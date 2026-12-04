@@ -180,7 +180,7 @@ def kernels_of(path):
         print(f"leo-kernel: {exc}", file=sys.stderr)
         return []
     if doc is None:
-        hint = "" if path.suffix == ".amdgcn" else " (a CUDA or plain ELF object would need a reader like this one)"
+        hint = "" if Path(path).suffix == ".amdgcn" else " (a CUDA or plain ELF object would need a reader like this one)"
         print(f"leo-kernel: {path}: no AMDHSA metadata note{hint}", file=sys.stderr)
         return []
     gfx = arch_of(path, doc)
