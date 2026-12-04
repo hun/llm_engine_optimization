@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Keep one release binary per commit, so comparing two versions needs no rebuild and no checkout.
-#   leo-bin build <RustingStrata checkout> origin/main     # clean build of a commit; prints the binary path
+#
 #   leo-bin build <RustingStrata checkout> origin/main     # clean build of a commit; prints the binary path
 #   leo-bin snap  <a branch worktree>   # build a working tree as it is
 #   leo-bin ls                                              # what is cached
@@ -24,7 +24,7 @@ BINS=${LEO_BINS:-$HERE/../bins}
 BUILD=${LEO_BUILD:-$HOME/.cache/leo-build}
 BIN_NAME=${LEO_BIN_NAME:-rustingstrata}
 
-usage() { sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 store() {  # store TREE SHA DIRTYHASH TARGETDIR BUILD_S CARGO_ARGS...
   local tree=$1 sha=$2 dh=$3 tdir=$4 secs=$5; shift 5
