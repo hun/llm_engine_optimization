@@ -233,8 +233,8 @@ listed as INVALID instead of compared:
 ```toml
 name = "ink-pin"
 mode = "bench"
-model = "~/models/Inkling-2-Mini-UD-Q4_K_XL.gguf"
-bin = "~/git_extern/RustingStrata/target/release/rustingstrata"
+model = "<models dir>/Inkling-2-Mini-UD-Q4_K_XL.gguf"
+bin = "<RustingStrata checkout>/target/release/rustingstrata"
 args = ["--gpu", "--backend", "hip", "--pp", "4096", "--tg", "64", "--reps", "1", "--vram-margin", "3000"]
 rounds = 2
 vram_margin_mb = 3000

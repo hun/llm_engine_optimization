@@ -1,10 +1,13 @@
 # llm_engine_optimization
 
-Tools and notes for making a local LLM inference engine faster on the machine these notes were written on (RX 9070 XT 16 GB, 94 GB
-RAM), distilled from the RustingStrata tuning sessions of November 2026. The tools turn the loop of
-"change a setting, build, run, compare" into one experiment file and one command, and keep the
-comparison honest: a quiet machine, interleaved runs with a measured noise floor, the same routing
-profile for every arm, and a record of which binary produced which number.
+Tools that answer "did that change actually make the engine faster" on a home machine: one desktop,
+one consumer card, no second machine to hold a baseline. The engine they were built around is
+RustingStrata, running Qwen3.8-Flash-Next and Inkling 2 Mini with the experts mixed between an RX
+9070 XT 16 GB and 94 GB of DDR4; the notes come from its tuning sessions of November 2026. A change
+is an experiment file: two arms that differ in one setting, interleaved runs with a measured noise
+floor, the same routing profile for every arm, and a record of which binary produced which number.
+The loop is the one [ROCm Hyperloom](#related-work) runs, adapted for one card in a desktop that
+also uses it.
 
 ```sh
 bin/leo-preflight
@@ -15,7 +18,15 @@ bin/leo-ab run examples/env-knob.toml               # run it
 
 `docs/STRATEGIES.md` lists what was tried, what each change returned and what it cost, and the
 rules a measurement has to follow here. `docs/PLACEMENT.md` explains where weights, experts and KV
-should live on this machine and how to move what does not fit, with the RustingStrata measurements behind each rule. `mined/` holds the three session-log reports it was written from.
+should live on this machine and how to move what does not fit, with the RustingStrata measurements behind each rule. `mined/` holds the five session-log reports it was written from.
+
+These are the tools the notes were made with, not a product: the measurement rules come first and the
+code is small enough to read before you run it. They were checked on one machine (RX 9070 XT, gfx1201,
+ROCm on Linux) and make assumptions about it that are named in [Port to another card](#port-to-another-card).
+They need Python 3.11 or newer and bash; bench mode needs nothing else, and serve mode starts each
+server through `svc`, a process supervisor that is not in this repository. `svc` must accept
+`start NAME -l LOG -- CMD` (returning once the command runs), `stop`, `status` and `forget`; without
+it, use bench mode or start the servers yourself and run `leo-harness`.
 
 ## Work on a kernel from Claude Code
 
@@ -26,7 +37,7 @@ reviewing or optimizing one kernel; it assumes RustingStrata's `src/cuda/kernels
 compiles at run time into `~/.cache/rusting_strata/<hash>.amdgcn`.
 
 ```sh
-cd ~/Projects/llm_engine_optimization
+cd llm_engine_optimization
 claude                       # loads ./CLAUDE.md, then ask for the kernel by name
 ```
 
@@ -63,8 +74,8 @@ another engine entirely (`cmd`, with its own `port`). `examples/env-knob.toml` i
 ```toml
 name = "kv-grow-moe"
 mode = "bench"
-model = "~/models/UD-IQ4_XS-v3.1/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf"
-bin = "~/git_extern/RustingStrata/target/release/rustingstrata"
+model = "<models dir>/UD-IQ4_XS-v3.1/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf"
+bin = "<RustingStrata checkout>/target/release/rustingstrata"
 args = ["--gpu", "--backend", "hip", "--pp", "4096,32768", "--tg", "64", "--reps", "1", "--chunk", "4096", ...]
 rounds = 2
 profile = "current"
@@ -127,8 +138,8 @@ The remaining keys and their defaults are in the docstring at the top of `bin/le
 experiment file and no checkout:
 
 ```sh
-bin/leo-bin build ~/git_extern/RustingStrata origin/main     # clean commit, in leo-bin's own worktree
-bin/leo-bin snap  ~/git_extern/RustingStrata/.claude/worktrees/kv-stage   # a tree as it is, uncommitted edits included
+bin/leo-bin build <RustingStrata checkout> origin/main     # clean commit, in leo-bin's own worktree
+bin/leo-bin snap  <a branch's worktree>          # a tree as it is, uncommitted edits included
 bin/leo-bin ls
 ```
 
@@ -178,7 +189,7 @@ bin/leo-kernel --json path/to/engine-cache       # one object or a directory, as
 ## Find which kernel changed
 
 ```sh
-bin/leo-rocprof run runs/prof/base -- ~/git_extern/RustingStrata/target/release/rustingstrata bench --model M --gpu --pp 4096 --tg 0 --reps 1
+bin/leo-rocprof run runs/prof/base -- <RustingStrata checkout>/target/release/rustingstrata bench --model M --gpu --pp 4096 --tg 0 --reps 1
 bin/leo-rocprof diff runs/prof/base runs/prof/new
 # total kernel time 35612.9 -> 27761.4 ms (-22.0%)
 #    base ms     new ms     delta         calls  kernel
@@ -197,9 +208,9 @@ line per cell (preflight state, binary provenance, environment, command, the eng
 VRAM and RSS), `summary.md`, and `cells/r<round>-<arm>/` with each cell's command and engine log.
 Cached binaries go to `bins/`. Both are on disk and ignored by git; `LEO_RUNS` and `LEO_BINS` move them.
 
-Nothing goes to `/tmp`. On this machine `/tmp` is RAM (tmpfs, up to 48 GB, no swap), so run data
-kept there lowers the free RAM that the next run's memory placement is computed from, and a reboot
-deletes it.
+Nothing goes to `/tmp`. On the machine these were built for `/tmp` is RAM (tmpfs, up to 48 GB, no
+swap), so run data kept there lowers the free RAM that the next run's memory placement is computed
+from, and a reboot deletes it. `tests/run.sh` is the check that needs no GPU and no model.
 
 ## Tools that are not here
 
@@ -207,3 +218,51 @@ The engine's own `bench --json-out` and `calibrate` are the measurement primitiv
 them. `strata-128k-test` in `~/.local/bin` is the long-context ladder for Strata alone. The model
 launchers (`rustingstrata-serve`, `strata-serve`) own their start and stop and hold the VRAM-budget
 arithmetic for daily use; they are not under version control.
+
+## Related work
+
+The structure comes from [ROCm Hyperloom](https://github.com/AMD-AGI/Hyperloom), AMD's harness for
+autonomous inference optimization on Instinct GPUs: profile a workload, search configurations and
+kernel changes, validate every candidate end to end, and carry what worked into a knowledge base so
+the next session does not rediscover dead ends. The leo tools are the same loop reduced to one
+machine: `leo-preflight` is the grounding step, `leo-rocprof` and `leo-kernel` the profiling,
+`leo-ab` the validation, and `leo-cells` the knowledge base, stored as the run directories on disk
+rather than a database.
+
+What differs is the target. Hyperloom runs vLLM, SGLang and xDiT on a server with many GPUs and
+hosts a fleet of agents; where one candidate fails, another is started. Here there is one card that
+also drives the desktop, no second machine for a baseline, and no way to run two servers at once. So
+the serial part is the expensive part, and most of what these tools add is the measurement
+discipline around it: the noise floor from repeated interleaved rounds, the same routing profile for
+every arm, a preflight that refuses to measure a busy card, and a record of which binary produced
+which number. A result is what `leo-ab` reports outside the noise floor of the same run; a vendor's
+speedup claim, or a kernel's resource count, is not one.
+
+The leo tools are an independent implementation, about 1,700 lines of Python and Bash, written from
+the RustingStrata work in `docs/` rather than from Hyperloom's code; the overlap is in the loop. There
+is no claim of parity with it, or of the breadth of what it checks.
+
+## Port to another card
+
+Everything above is shaped by this machine: one AMD card on Linux, 94 GB of no-swap RAM, a desktop
+on the same VRAM, and an engine that JIT-compiles HIP kernels so the kernel cache is plain ELF files.
+An NVIDIA version needs the changes below; nothing needs to change in the measurement rules.
+
+| area | what is AMD now | what a port needs |
+|---|---|---|
+| VRAM sampling (`leo-preflight`, `leo-ab/margin_limit`) | `/sys/class/drm/card*/device/mem_info_vram_{total,used}` on amdgpu | `nvmlDeviceGetMemoryInfo`; the sysfs counters do not exist for the NVIDIA driver |
+| which process holds the card | kfd's per-process list under `/sys/class/kfd/kfd/proc/` | `nvmlDeviceGetComputeRunningProcesses` (the CLI form is `nvidia-smi --query-compute-apps=pid,used_memory`); the engine names stay the same |
+| cache and kernel objects (`leo-kernel`, `leo-ab` `promote`) | `.amdgcn` files in the engine JIT cache, AMDHSA msgpack metadata in the ELF note, gfx target in the file | `.cubin` or the cache format the engine writes, CUDA's `.nv.info` and the ELF note, a compiler target such as `sm_120`; the wave-slot rules become registers and shared memory per block |
+| occupancy rules (`leo-kernel`) | 1536 VGPRs per SIMD in 24-VGPR blocks, 16 wave slots, 64 KiB LDS per group | 65536 registers per SM, so `min(16, 1536 // ceil(vgprs/24))` becomes `65536 // (vgprs * 64)` resident warps, and the 64 KiB LDS cap becomes 48 KiB per block without the dynamic-shared-memory opt-in |
+| engine record | `strata.bench.v1`: `ctx`, `chunk`, `kv`, `mtp`, `results[].pp`, prefill/decode means | the same fields from another engine's `--json-out`; `leo-ab.metrics` is the only place that reads them |
+| profiling (`leo-rocprof`) | `rocprofv3 --kernel-trace --stats`, `*kernel_stats.csv` | `nsys profile --stats` and `nsys stats --report cuda_gpu_kern_sum`; `leo-rocprof diff` reads the same per-kernel totals, so only the parse changes |
+| whether the machine is quiet (`leo-preflight`) | loadavg, `/proc/meminfo`, `/tmp` as tmpfs, `scaling_governor` and boost under `/sys/devices/system/cpu` | the cpufreq files exist on x86 either way; a Windows machine needs a different preflight entirely |
+| the engine's own hook | `--prompt-file`, `STRATA_WORKER_PROF`, and `leo-ab`'s `promote` of newly compiled kernels | the harness runs any engine with a `bench --json-out` or a serve endpoint; the record shape is read only in `leo-ab.metrics` and `leo-cells.metric_values` |
+
+The pieces to keep are `leo-ab`'s scheduling and summary, `leo-cells`, and `leo-bin`: none of them
+reads hardware except through the two VRAM functions. Open an issue with the card and driver row
+before changing those rules; a card with more than one compute context, or a machine with two cards,
+changes what "the card is quiet" means and should be decided once rather than per port.
+
+A change found on an NVIDIA card is worth reporting back as a record in the same shape, engine name
+included, so `leo-cells` can index it even when the port is not merged.

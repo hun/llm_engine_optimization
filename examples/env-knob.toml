@@ -2,14 +2,14 @@
 # Bench mode: the engine's own timing (strata.bench.v1), no server.
 name = "kv-grow-moe"
 mode = "bench"
-model = "~/models/UD-IQ4_XS-v3.1/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf"
-bin = "~/git_extern/RustingStrata/target/release/rustingstrata"
+model = "<models dir>/UD-IQ4_XS-v3.1/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf"
+bin = "<RustingStrata checkout>/target/release/rustingstrata"
 # A real source file as the prompt: bench's built-in prose routes few experts (see docs/STRATEGIES.md).
 # Everything both arms share. Pin chunk, ctx, kv and mtp here so the calibration file cannot pick
 # different values per arm; leo-ab stops if the records disagree anyway.
 args = ["--gpu", "--backend", "hip", "--pp", "4096,32768", "--tg", "64", "--reps", "1",
         "--ctx", "131072", "--kv", "q8", "--mtp", "0", "--chunk", "4096", "--vram-margin", "3000",
-        "--prompt-file", "~/git_extern/RustingStrata/src/serve.rs"]
+        "--prompt-file", "<RustingStrata checkout>/src/serve.rs"]
 env = { STRATA_MLOCK_EXPERTS = "1" }   # the launchers set it; a plain bench does not
 rounds = 2                             # 2 rounds = ABBA; 3 for a change you expect under 5 %
 profile = "current"                    # every arm starts from today's routing profile

@@ -1,6 +1,6 @@
 # Working on a kernel from Claude Code
 
-This page is the procedure for reviewing or optimizing one GPU kernel with Claude Code on the machine these notes were written on. It
+This page is the procedure for reviewing or optimizing one GPU kernel with Claude Code on the machine it was built for. It
 covers the order of the steps, the commands each step runs, and the check that decides whether a kernel
 change is real. `README.md` describes the tools themselves; this page says how a session uses them
 together.
@@ -16,7 +16,7 @@ Claude Code loads `CLAUDE.md` from the project directory it is started in. Put t
 once; every session started in this directory then has them:
 
 ```sh
-cd ~/Projects/llm_engine_optimization
+cd <this repository>
 cat > CLAUDE.md <<'EOF'
 # llm_engine_optimization
 
@@ -47,11 +47,11 @@ the page it cites, not in `CLAUDE.md`.
 time and not by its name in a commit.
 
    ```sh
-   cd ~/git_extern/RustingStrata
+   cd <RustingStrata checkout>
    STRATA_TEST_BACKENDS=hip cargo test --release --test inkling2_prefill   # compiles and runs the kernel
-   cd ~/Projects/llm_engine_optimization
+   cd <this repository>
    bin/leo-rocprof run runs/prof-attn -- env STRATA_TEST_BACKENDS=hip \
-     ~/git_extern/RustingStrata/target/release/deps/inkling2_prefill-<hash>
+     <RustingStrata checkout>/target/release/deps/inkling2_prefill-<hash>
    ```
 
    `leo-rocprof run` prints the per-kernel table. The test above is one launch; a kernel worth tuning

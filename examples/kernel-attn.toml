@@ -4,11 +4,11 @@
 # docs/KERNEL-WORKFLOW.md. A real source file as the prompt, because bench's filler routes few experts.
 name = "attn-kp16"
 mode = "bench"
-model = "~/models/inkling-UD-Q4_K_XL/Inkling-2-Mini-UD-Q4_K_XL.gguf"
-bin = "~/git_extern/RustingStrata/target/release/rustingstrata"
+model = "<models dir>/inkling-UD-Q4_K_XL/Inkling-2-Mini-UD-Q4_K_XL.gguf"
+bin = "<RustingStrata checkout>/target/release/rustingstrata"
 args = ["--gpu", "--backend", "hip", "--pp", "4096,32768", "--tg", "64", "--reps", "1",
         "--ctx", "131072", "--kv", "f16", "--mtp", "0", "--chunk", "4096", "--vram-margin", "3000",
-        "--prompt-file", "~/git_extern/RustingStrata/src/serve.rs"]
+        "--prompt-file", "<RustingStrata checkout>/src/serve.rs"]
 rounds = 3                              # a kernel gain is expected under 5 %: three rounds, not two
 profile = "current"
 kernel_resources = true                 # each cell stores its kernels' VGPR/LDS/spill summary

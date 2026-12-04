@@ -2,8 +2,8 @@
 # (leo-harness). Strata's no-drafter tag needs --spec 2 internally; the tag carries that.
 name = "rs-vs-strata"
 mode = "serve"
-model = "~/models/UD-IQ4_XS-v3.1/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf"
-bin = "~/git_extern/RustingStrata/target/release/rustingstrata"
+model = "<models dir>/UD-IQ4_XS-v3.1/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf"
+bin = "<RustingStrata checkout>/target/release/rustingstrata"
 args = ["--gpu", "--backend", "hip", "--ctx", "131072", "--kv", "q8", "--mtp", "0",
         "--vram-margin", "3000", "--think", "false"]
 env = { STRATA_MLOCK_EXPERTS = "1" }
