@@ -99,10 +99,14 @@ def notes(path):
     b = Path(path).read_bytes()
     if b[:4] != b"\x7fELF":
         raise ValueError(f"{path}: not an ELF code object")
-    shoff, shentsize = struct.unpack_from("<Q", b, 0x28)[0], struct.unpack_from("<H", b, 0x3A)[0]
-    shnum, shstrndx = struct.unpack_from("<H", b, 0x3C)[0], struct.unpack_from("<H", b, 0x3E)[0]
-    sections = [struct.unpack_from("<IIQQQQIIQQ", b, shoff + i * shentsize) for i in range(shnum)]
-    names_at = sections[shstrndx][4]
+    try:
+        shoff, shentsize = struct.unpack_from("<Q", b, 0x28)[0], struct.unpack_from("<H", b, 0x3A)[0]
+        shnum, shstrndx = struct.unpack_from("<H", b, 0x3C)[0], struct.unpack_from("<H", b, 0x3E)[0]
+        sections = [struct.unpack_from("<IIQQQQIIQQ", b, shoff + i * shentsize) for i in range(shnum)]
+        names_at = sections[shstrndx][4]
+    except (struct.error, IndexError) as exc:
+        # Truncated, or not a code object any backend here writes; a directory may hold one such file.
+        raise ValueError(f"{path}: no readable ELF section table ({exc})") from exc
     out = []
     for s in sections:
         if s[1] != 7:  # SHT_NOTE
@@ -170,9 +174,14 @@ def resources(name, k, gfx):
 
 def kernels_of(path):
     """The kernels of one code object, from its metadata; empty with a message when it carries none."""
-    doc = metadata(path)
+    try:
+        doc = metadata(path)
+    except (ValueError, OSError) as exc:
+        print(f"leo-kernel: {exc}", file=sys.stderr)
+        return []
     if doc is None:
-        print(f"leo-kernel: {path}: no AMDHSA metadata note", file=sys.stderr)
+        hint = "" if path.suffix == ".amdgcn" else " (a CUDA or plain ELF object would need a reader like this one)"
+        print(f"leo-kernel: {path}: no AMDHSA metadata note{hint}", file=sys.stderr)
         return []
     gfx = arch_of(path, doc)
     rows = []

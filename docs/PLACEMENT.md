@@ -122,9 +122,12 @@ gives (`plan-borrowing.md` §"Keep resident K/V on the device"). So:
 - **Running decode attention on the CPU over host KV** reads at DRAM speed and sends only queries and results over
   PCIe. RustingStrata has it as `STRATA_KV_HOST=N|all` (layers from N on, mapped pinned 2 MB pages, CPU attention,
   `attn_merge` on the card; PR #106): 14.7 tok/s at 52K on Qwen3.8-27B [4070S]. Its prefill copies each host layer's
-  prefix into a VRAM buffer pair and runs the normal kernel: 52K prefill 183 -> 658-698 tok/s [4070S]. **It is CUDA
-  only** — HIP and Vulkan implement neither `alloc_host` nor `attn_host`, so on this card it silently allocates device
-  memory. It also competes with CPU experts for the same 36 GB/s.
+  prefix into a VRAM buffer pair and runs the normal kernel: 52K prefill 183 -> 658-698 tok/s [4070S]. **HIP got it
+  on 2026-12-04** (`0d8cb1f`), backed by the same CUDA design; Vulkan still implements neither `alloc_host` nor
+  `attn_host`. Measured at 256K context on Qwen4-35B-A3B [9070], against the same run with the K/V in VRAM: decode
+  59.85 against 61.3 tok/s (−2.4 %), prefill 4.3 % ahead, the K/V bytes freed for experts, and KL divergence at 32K
+  0.0077 against 0.0074 for f16 (`runs/qwen4-hip-256k-kv`, `runs/qwen4-hip-kld`). It competes with CPU experts for the
+  same 36 GB/s, so it pays only past the context VRAM holds, and its prefill staging prefix is still a copy.
 - **A VRAM window over a host copy** keeps the recent positions on the card and streams older blocks. Strata does
   this (`--kv-streaming`, auto from 64K, a 32,768-token window): 87.5-92.1% of block reads hit VRAM, 180-280 MiB
   per request read from RAM, 3.6 GB of RAM at 256K [9070]. The window is what gave Strata 3698 slots against
@@ -260,7 +263,10 @@ The model path is an example; use the file you have. Check `leo-preflight` first
   inferred from engine runs.
 - VRAM saved by ring-allocated sliding-window KV, as slots, on Inkling 2 and Kolibri; and what the main engine and
   Gemma 4 would gain from ring allocation.
-- Host-KV attention (`STRATA_KV_HOST`) on HIP: not implemented; nothing measured on this card.
+- Why host KV (`STRATA_KV_HOST`) loses decode at 256K even though it frees the K/V bytes: the CPU attention and the
+  CPU experts contend for DRAM. The split of the two has not been measured.
+- The host-KV prefill path still copies each host layer's prefix into a VRAM buffer; the cost of that prefix copy at
+  depth is not measured.
 - Why `STRATA_KV_GROW_MOE` loses prefill past 32K under `serve` and not under `bench`.
 - Prefill borrowing of expert slots or of the output head in RustingStrata.
 - `STRATA_MOE_PREFETCH`, `STRATA_COLD_KEEP` and `STRATA_DIRECT_ROWS` on this machine.

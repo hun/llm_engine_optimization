@@ -6,6 +6,8 @@ experts), with Strata as the reference engine. The machine is one RX 9070 XT (16
 drives the desktop, 94 GB of dual-channel DDR4 without swap, and PCIe 3.0. A model larger than the card
 runs as a mixture-of-experts split: the most used experts sit in VRAM ("the pool"), the rest are copied
 up per use or run on the CPU. Almost every payoff below is about where an expert is when a token needs it.
+The tables were extended on 2026-12-04 with the Qwen4-35B-A3B runs in `runs/qwen4-hip-*` and a survey of
+the engine's branches since 2026-11-26; those rows say which of the two they came from.
 
 The source material is in `mined/` (one report per group of sessions, with session ids and times).
 A number marked **[T]** was seen in tool output; **[C]** is a claim or estimate nobody measured. Each
@@ -90,6 +92,9 @@ the profile showed a kernel at under ~15 % of the time.
 | parallel graph branches (Inkling) | decode 66 → 16 [T] | | dead end |
 | `STRATA_VERIFY_GEMM=2` on HIP | 17-23 % slower [T] | | documented, off |
 | int8 WMMA prefill GEMM, chunked delta-rule scan | ceiling ~4 % of prefill [C from kernel share]; int8 6.6-16x slower in the inner loop [T] | | not built (`docs/HIP.md`) |
+| dense GEMV rows per warp sized to two blocks per CU (`rpw_dense`, `6bb2333`) | Qwen4-35B-A3B decode 76.4 → 87.7 tok/s at 512, 71.2 → 81.2 at 4096; prefill within noise [T] (`runs/qwen4-hip-rpw`, 3 rounds) | the CU count comes back as WGPs on RDNA and is doubled for gfx10-12; below that the rule sizes launches for half the card. The best rows-per-warp is the one giving ~2 blocks a CU, not a fixed row threshold: `hc_attn_up 8192x256` Q8_0 measures 12.9/25.5/22.5/6.7/9.2 µs at rows-per-warp 1/2/4/8/16 [T, engine microbench] | kept |
+| the same rule for MoE GEMVs, plus the CU count fixed (`7c20ce2`) | Qwen4 decode +4.9 % at 512, +3.9 % at 4096 over `d5aff37`; prefill within noise [T] (`runs/qwen4-hip-moe-rpw`, 3 rounds) | MoE shapes with `cols <= 512` still take rows-per-warp 2 outright, because the rule lands wrong there | kept |
+| dense weights in 64 MiB first-fit chunks instead of one `hipMalloc` each (`arena.rs`, `745188c`) | 518 MB back from allocation rounding: load plan 4256 → 3738 MB, 487 dense tensors under 2 MiB in Qwen4 share chunks, decode within noise, hit rate 95.8 → 96.3 % [T] (`runs/qwen4-hip-arena`) | a tensor of half a chunk or more, or one the backend converts, still takes its own buffer (`STRATA_WEIGHT_ARENA=0` restores the old path) | kept |
 
 ### Speculative decoding
 
@@ -99,6 +104,7 @@ block is expensive, so every drafter was measured on realistic text before it wa
 | change | payoff | cost | verdict |
 |---|---|---|---|
 | Qwen DFlash2 `--mtp 5` at 8K | 37.2 → 42.2 tok/s (72 % accepted); mtp 3: 40.1, mtp 7: 39.9 [T] | | use 5, not yet the default |
+| Qwen4-35B-A3B native MTP, `--mtp` 0..3 at pp 512 and 4096, `STRATA_MLOCK_EXPERTS=1` | at a 512-token prompt decode 95.5 (mtp 0) → 109.9 (mtp 1) → 106.5 (mtp 2) → 101.7 (mtp 3) [T, ±0.2 %]; at 4096 the peak is mtp 2 (97.0 against 90.1, +7.7 %), mtp 3 only +2.7 %; prefill −1.7 to −2.1 % at 4096, and pp512 prefill falls 745 → 707 as mtp rises [T] (`runs/qwen4-hip-mtp`, 2 rounds) | the MTP block is fed during prefill, so prefill pays; expert hit rate drops 1.6-2.7 points at 4096 because the drafted rows change which experts are wanted | mtp 1 at short prompts, mtp 2 at 4K and up; not a default |
 | Inkling n-gram drafter, copy/paste and fresh code | 56.5 → 64.5 and 50.8 → 55.0 [T] | on the repeating bench text 63.4 → 74.6 at 92.7 % acceptance, which no real request reaches | opt-in |
 | Inkling n-gram controllers on a multi-turn edit and prose scenario | -5 to -17 % against no drafter (49.3) [T]; pinned on -27 % | | stays opt-in (b8247d3 on `dspark-fix`) |
 | Inkling DSpark / DFlash2 block 8 | -33 to -69 % everywhere [T] | verify costs ~26 ms + 11.3 ms per row against 17.4 ms per plain token | dead end until a cheaper verify; porting `step_fast`'s mailbox to n rows is ~1 week [C] |
@@ -114,6 +120,8 @@ worse, we won't do that").
 | `STRATA_KV_GROW_MOE` (Qwen) | bench +2.6-5.2 % decode, +289 slots at 32K [T]; under serve prefill drops past 32K (120K: 418 vs 643) and decode 14.8 vs 22.2 [T] | grew into an OOM once at margin 2048; falling back to a fixed cap is unsafe because `kv_store` writes absolute positions | off by default; the serve regression is unexplained |
 | Inkling host-staged KV grow | +5-7 % (1139/659 → 1217-1346/694-710) [T] | | kept |
 | Inkling KV loan from the pool | worth 185 slots at 64K against the 254 the plan assumed [T] | | dropped |
+| Qwen4-35B-A3B q8 KV at 256K context | decode +11.4 %, prefill +4.4 % against f16 KV at the same 256K [T] (`runs/qwen4-hip-256k-kv`, 2 rounds); KL divergence against llama.cpp at 32K 0.0077 against 0.0074 for f16 (±0.0002), same top-token 94.08 % [T] | q8 is the floor here; the earlier "much worse" verdict was about taking KV below q8 | kept |
+| Qwen4-35B-A3B K/V in mapped host RAM (`STRATA_KV_HOST`, `0d8cb1f`) | decode −2.4 % at 256K with the K/V out of VRAM, so the experts get the slots [T] (`runs/qwen4-hip-256k-kv`); KL at 32K 0.0077 against 0.0074 f16, same top-token 94.08 % [T] | needs the CPU decode attention and pinned 2 MB pages; it competes with CPU experts for the same 36 GB/s, and is worth it only past the context VRAM holds | kept, opt-in |
 
 ### Copy a rival's configuration
 
