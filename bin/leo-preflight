@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# Is the machine quiet enough for a measurement? One line of facts, exit 0 if yes, 1 if not.
+#
+#   leo-preflight                     # defaults below
+#   leo-preflight --vram-free-mb 4096 --max-load 2 --ports 8083
+#   leo-preflight --json              # the same facts as one JSON object (leo-ab stores it per run)
+#   leo-preflight --quiet             # no output, exit code only
+#
+# Checks, each a reason the result of a run would not be comparable or the desktop would suffer:
+#   VRAM free   from the card's sysfs counter, which counts the desktop. hipMemGetInfo does not,
+#               and a run sized from it crashed the driver on 2026-11-23. Default floor 3072 MB.
+#   load        1-minute loadavg. A regression suite or rsync in the background moved results by
+#               4-30 %. Default ceiling 3.0.
+#   ports       a listener on an engine port means another server holds (or is loading onto) the
+#               card. Default 8081 8082 8083 8090.
+#   engines     rustingstrata / strata processes found by exact name.
+#   holder      a process with more than 1 GiB resident on the card, read from the kernel's
+#               /sys/class/kfd/kfd/proc/<pid>/vram_<gpu_id>. The aggregate counter above cannot tell
+#               the desktop from an orphan; this names the pid and its command so the BUSY line says
+#               what to stop. Falls back to amd-smi when the kernel's list cannot be read in this view.
+#   clock       every CPU's scaling_governor and boost state. With experts on the CPU, a governor or
+#               boost switch between two cells is a measurement variable, so a series that crossed one
+#               is visible in its records (`leo-ab` compares each cell's clock to the first cell's).
+#   tmpfs       bytes held by /tmp. On this machine /tmp is RAM, so run data kept there shrinks the
+#               RAM the next run sees. Default ceiling 4096 MB.
+set -euo pipefail
+
+VRAM_FREE_MB=${LEO_VRAM_FREE_MB:-3072}
+MAX_LOAD=${LEO_MAX_LOAD:-3.0}
+MAX_TMPFS_MB=${LEO_MAX_TMPFS_MB:-4096}
+PORTS="8081 8082 8083 8090"
+MODE=text
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --vram-free-mb) VRAM_FREE_MB=$2; shift 2 ;;
+    --max-load) MAX_LOAD=$2; shift 2 ;;
+    --max-tmpfs-mb) MAX_TMPFS_MB=$2; shift 2 ;;
+    --ports) PORTS=$2; shift 2 ;;
+    --json) MODE=json; shift ;;
+    --quiet|-q) MODE=quiet; shift ;;
+    -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "leo-preflight: unknown argument $1" >&2; exit 2 ;;
+  esac
+done
+
+card=""
+for d in /sys/class/drm/card*/device; do
+  [ -r "$d/mem_info_vram_total" ] && { card=$d; break; }
+done
+if [ -n "$card" ]; then
+  vram_total=$(( $(cat "$card/mem_info_vram_total") >> 20 ))
+  vram_used=$(( $(cat "$card/mem_info_vram_used") >> 20 ))
+else
+  vram_total=0; vram_used=0
+fi
+vram_free=$(( vram_total - vram_used ))
+load=$(cut -d' ' -f1 /proc/loadavg)
+mem_avail=$(( $(awk '/^MemAvailable:/{print $2}' /proc/meminfo) >> 10 ))
+tmpfs_used=0
+if [ "$(findmnt -no FSTYPE /tmp 2>/dev/null)" = tmpfs ]; then
+  tmpfs_used=$(df -m --output=used /tmp | tail -1 | tr -d ' ')
+fi
+busy_ports=""
+for p in $PORTS; do
+  ss -Hltn "sport = :$p" 2>/dev/null | grep -q . && busy_ports="$busy_ports $p"
+done
+busy_ports=${busy_ports# }
+engines=$( { pgrep -x rustingstrata || true; pgrep -x strata || true; } | tr '\n' ' ')
+engines=${engines% }
+
+# The kernel's per-process VRAM, above the 1 GiB that page tables and a bare context do not reach.
+holder=""
+kfd=/sys/class/kfd/kfd
+gpu_id=""
+if [ -r "$kfd/topology/nodes/0/gpu_id" ]; then
+  for n in "$kfd"/topology/nodes/*/gpu_id; do
+    [ -r "$n" ] || continue
+    g=$(cat "$n" 2>/dev/null) && [ -n "$g" ] && [ "$g" != 0 ] && { gpu_id=$g; break; }
+  done
+fi
+# The list is readable only when it names a process; an empty directory is a view that cannot see them.
+kfd_readable=false
+[ -n "$gpu_id" ] && [ -n "$(ls -A "$kfd/proc" 2>/dev/null)" ] && kfd_readable=true
+if $kfd_readable; then
+  for d in "$kfd"/proc/*; do
+    pid=${d##*/}
+    case $pid in ''|*[!0-9]*) continue ;; esac
+    b=$(cat "$d/vram_$gpu_id" 2>/dev/null) && [ -n "$b" ] && [ "$b" -gt 1073741824 ] || continue
+    cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | cut -c1-60)
+    [ -z "$cmd" ] && cmd="(exiting)"
+    holder="${holder:+$holder }$pid:$(( b >> 20 ))MB:${cmd:-?}"
+  done
+fi
+
+# Every CPU's governor and boost state, as the least and the set, so a series can be checked for drift.
+governors=$(cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor 2>/dev/null | sort -u | tr '\n' ',' )
+governors=${governors%,}
+boost=na
+for f in /sys/devices/system/cpu/cpufreq/boost /sys/devices/system/cpu/cpu0/cpufreq/boost; do
+  [ -r "$f" ] && { [ "$(cat "$f")" = 1 ] && boost=on || boost=off; break; }
+done
+clock="${governors:-?}/boost=$boost"
+
+reasons=()
+[ -z "$card" ] && reasons+=("no amdgpu sysfs VRAM counter")
+[ "$vram_free" -lt "$VRAM_FREE_MB" ] && reasons+=("VRAM free ${vram_free} MB < ${VRAM_FREE_MB}")
+awk -v l="$load" -v m="$MAX_LOAD" 'BEGIN{exit !(l>=m)}' && reasons+=("load $load >= $MAX_LOAD")
+[ -n "$busy_ports" ] && reasons+=("listening: $busy_ports")
+[ -n "$engines" ] && reasons+=("engine pids: $engines")
+[ "$tmpfs_used" -gt "$MAX_TMPFS_MB" ] && reasons+=("/tmp holds ${tmpfs_used} MB of RAM > ${MAX_TMPFS_MB}")
+[ -n "$holder" ] && reasons+=("card held by ${holder}")
+
+ok=true; [ ${#reasons[@]} -gt 0 ] && ok=false
+case "$MODE" in
+  json)
+    vram_holder=$(printf '%s' "$holder" | sed 's/"/\\"/g')
+    $kfd_readable || vram_holder="(kernel process list not readable: aggregate VRAM only)"
+    printf '{"ok":%s,"vram_used_mb":%d,"vram_total_mb":%d,"vram_free_mb":%d,"load1":%s,"mem_available_mb":%d,"tmpfs_used_mb":%d,"busy_ports":"%s","engine_pids":"%s","holder":"%s","clock":"%s","reasons":"%s"}\n' \
+      "$ok" "$vram_used" "$vram_total" "$vram_free" "$load" "$mem_avail" "$tmpfs_used" "$busy_ports" "$engines" "$vram_holder" "$clock" \
+      "$(IFS=';'; echo "${reasons[*]:-}")" ;;
+  text)
+    line="vram free ${vram_free}/${vram_total} MB  load ${load}  ram avail ${mem_avail} MB  /tmp ${tmpfs_used} MB  cpu ${clock}"
+    if $ok; then echo "ok    $line"; else echo "BUSY  $line  -- $(IFS=';'; echo "${reasons[*]}")"; fi ;;
+esac
+$ok

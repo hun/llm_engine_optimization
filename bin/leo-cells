@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+"""What earlier runs measured: query the cell records before spending a new one.
+
+    leo-cells                                  # one line per series, newest first
+    leo-cells --model Qwen3.6 --env STRATA_EXPERT_MB=*
+    leo-cells --binish 3e5211fd                # series that ran a binary whose sha starts so
+    leo-cells --verdict kept --summary
+    leo-cells --for examples/env-knob.toml      # what a planned experiment has already answered
+    leo-cells --verdict dead-end rundir --why "OOM at 32K with margin 1500"
+
+`runs/<series>/<stamp>/results.jsonl` is the source. Each line is one cell and carries the arm's
+env, binary provenance, preflight state and either a bench record or the serve records, so the
+index is rebuilt from the files on disk every time; there is no second store to go stale.
+
+The verdict is the one judgement the files cannot hold: whether the series was kept, reverted or
+is a dead end. `--verdict` writes it once to `verdict.json` beside `results.jsonl`, and `--for`
+prints earlier answers for the same arms so a repeat measurement is a decision, not a habit.
+"""
+import argparse, json, os, statistics, sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+RUNS = Path(os.environ.get("LEO_RUNS", REPO / "runs"))
+VERDICTS = {"kept", "reverted", "dead-end", "unknown"}
+#: Closed vocabulary of why a cell produced no number. Free text is not aggregated; this is.
+FAILURE_CLASSES = ("oom", "cpu_fallback", "timeout", "no_record", "preflight", "harness", "mismatch", "vram_watch")
+
+
+def classify(error, invalid):
+    """A failure class for a cell record, or None when it produced a number."""
+    if invalid:
+        return "cpu_fallback"
+    if not error:
+        return None
+    low = str(error).lower()
+    if "preflight" in low:
+        return "preflight"
+    if "timeout" in low:
+        return "timeout"
+    if "no bench.json" in low:
+        return "no_record"
+    if "harness" in low:
+        return "harness"
+    if "vram free" in low or "vram_watch" in low:
+        return "vram_watch"
+    if "out of memory" in low or "oom" in low:
+        return "oom"
+    if "exit" in low:
+        return "harness"
+    return "harness"
+
+
+def series():
+    """Every series with a results.jsonl, newest first."""
+    out = []
+    for d in RUNS.glob("*/*"):
+        if (d / "results.jsonl").exists():
+            out.append(load(d))
+    return sorted(out, key=lambda s: s["dir"].stat().st_mtime, reverse=True)
+
+
+def load(d):
+    """One series: the experiment as run, its cells, verdict and per-arm medians."""
+    exp = {}
+    t = d / "experiment.toml"
+    if t.exists():
+        try:
+            import tomllib
+            exp = tomllib.loads(t.read_text())
+        except (OSError, ValueError):
+            exp = {}
+    cells = []
+    for line in (d / "results.jsonl").read_text().splitlines():
+        if line.strip():
+            try:
+                cells.append(json.loads(line))
+            except ValueError:
+                continue
+    v = json.loads((d / "verdict.json").read_text()) if (d / "verdict.json").exists() else {}
+    return {"dir": d, "name": d.parent.name, "stamp": d.name, "exp": exp, "cells": cells,
+            "verdict": v.get("verdict", "unknown"), "why": v.get("why", "")}
+
+
+def metric_values(cell):
+    """The flat metrics of a cell, the same keys summary.md reports."""
+    m, rec = {}, cell.get("record") or {}
+    for r in rec.get("results") or []:
+        if "pp" in r:
+            for f in ("prefill_tok_s", "decode_tok_s"):
+                if r.get(f, {}).get("mean") is not None:
+                    m[f"pp{r['pp']} {f.split('_')[0]}"] = r[f]["mean"]
+    for r in cell.get("records") or []:
+        if not r.get("warmup"):
+            m[f"{r.get('target')} prefill"] = r.get("prefill_tps")
+            m[f"{r.get('target')} decode"] = r.get("decode_tps")
+    return m
+
+
+def arm_medians(cells):
+    """{arm: {metric: median or None}} plus which arms are a control worth comparing against."""
+    out = {}
+    for c in cells:
+        if c.get("error") or c.get("invalid"):
+            continue
+        for k, v in metric_values(c).items():
+            if v is not None:
+                out.setdefault(c["label"], {}).setdefault(k, []).append(v)
+    return {a: {k: statistics.median(v) for k, v in d.items()} for a, d in out.items()}
+
+
+def summary_line(s):
+    ok = [c for c in s["cells"] if not c.get("error") and not c.get("invalid")]
+    fails = [classify(c.get("error"), c.get("invalid")) for c in s["cells"] if c.get("error") or c.get("invalid")]
+    bad = ", ".join(f"{k}×{v}" for k, v in sorted({k: fails.count(k) for k in fails}.items())) or "-"
+    model = str(s["exp"].get("model", "") or "").rsplit("/", 1)[-1]
+    return (f"{s['stamp']}  {s['name']:22.22s} {s['verdict']:9s} arms {len(s['exp'].get('arm', []))}  "
+            f"cells ok {len(ok)}/{len(s['cells'])}  failures [{bad}]  {model}")
+
+
+def matches(s, model=None, env=None, binish=None, verdict=None):
+    if verdict and s["verdict"] != verdict:
+        return False
+    if binish and not any(str((c.get("provenance") or {}).get("sha256", "")).startswith(binish) for c in s["cells"]):
+        return False
+    if model:
+        paths = {str((c.get("record") or {}).get("model", {}).get("path", "")) for c in s["cells"]}
+        paths |= {str(s["exp"].get("model", "") or "")}
+        if not any(model.lower() in p.lower() for p in paths):
+            return False
+    if env:
+        for want in env:
+            if "=" not in want:
+                return False
+            name, value = want.split("=", 1)
+            if not any((c.get("env") or {}).get(name) == value or (value == "*" and name in (c.get("env") or {}))
+                       for c in s["cells"]):
+                return False
+    return True
+
+
+def write_verdict(rundir, verdict, why):
+    if verdict not in VERDICTS:
+        sys.exit(f"leo-cells: verdict must be one of {sorted(VERDICTS)}")
+    d = Path(rundir)
+    if not (d / "results.jsonl").exists():
+        sys.exit(f"leo-cells: {d} has no results.jsonl")
+    (d / "verdict.json").write_text(json.dumps({"verdict": verdict, "why": why}) + "\n")
+    print(f"{d}: {verdict}" + (f" -- {why}" if why else ""))
+
+
+def arms_of(exp_path):
+    """The arms of an experiment file, for `--for`."""
+    import tomllib
+    e = tomllib.loads(Path(exp_path).read_text())
+    return e, [a["label"] for a in e.get("arm", [])]
+
+
+def for_experiment(path):
+    """Print what earlier series with the same model and arms measured, so a plan is informed by it."""
+    e, labels = arms_of(path)
+    model = str(e.get("model", "") or "")
+    hits = []
+    for s in series():
+        arms = [a.get("label") for a in s["exp"].get("arm", [])]
+        if not arms:
+            continue
+        shared = set(arms) & set(labels)
+        same_model = model and model in {str((c.get("record") or {}).get("model", {}).get("path", ""))
+                                         for c in s["cells"]} | {str(s["exp"].get("model", "") or "")}
+        if shared or same_model:
+            hits.append((s, shared))
+    if not hits:
+        print(f"no earlier series for {Path(path).name}: this measurement is new")
+        return
+    print(f"{len(hits)} earlier series touch this experiment's arms or model; newest first")
+    for s, shared in hits[:15]:
+        med = arm_medians(s["cells"])
+        note = f"shared arms: {', '.join(sorted(shared))}" if shared else "same model only"
+        print(f"\n  {summary_line(s)}  ({note})")
+        for arm, ms in med.items():
+            top = sorted(ms.items(), key=lambda kv: -kv[1])[:3]
+            print(f"    {arm:14s} " + "  ".join(f"{k} {v:g}" for k, v in top))
+        if s["verdict"] != "unknown":
+            print(f"    verdict: {s['verdict']}" + (f" -- {s['why']}" if s["why"] else ""))
+
+
+def render(s, verbose):
+    print(summary_line(s))
+    if verbose:
+        for c in s["cells"]:
+            cls = classify(c.get("error"), c.get("invalid"))
+            if cls:
+                print(f"    r{c.get('round')} {c.get('label')}: {cls}: {c.get('error') or c.get('invalid')}")
+        if s["verdict"] != "unknown":
+            print(f"    verdict: {s['verdict']}" + (f" -- {s['why']}" if s["why"] else ""))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
+    ap.add_argument("path", nargs="?", help="a series dir to mark (with --verdict) or show")
+    ap.add_argument("--verdict", help="record a judgement: " + ", ".join(sorted(VERDICTS)))
+    ap.add_argument("--why", default="", help="one line of why, stored with the verdict")
+    ap.add_argument("--for", dest="experiment", metavar="EXPERIMENT", help="print what earlier series did with this experiment")
+    ap.add_argument("--model", help="only series that ran a model path containing this")
+    ap.add_argument("--env", action="append", default=[], metavar="NAME=VALUE", help="only series with this env (VALUE may be *)")
+    ap.add_argument("--binish", help="only series that ran a binary whose sha256 starts so")
+    ap.add_argument("--all", action="store_true", help="every series, not only those that finished")
+    ap.add_argument("--verbose", action="store_true", help="list failed and invalid cells as their failure class")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+    if a.experiment:
+        for_experiment(a.experiment)
+        return 0
+    if a.path and a.verdict:
+        write_verdict(a.path, a.verdict, a.why)
+        return 0
+    if a.path:
+        s = load(Path(a.path))
+        if a.json:
+            print(json.dumps({k: v for k, v in s.items() if k != "cells"}))
+        else:
+            render(s, True)
+        return 0
+    found = [s for s in series() if matches(s, a.model, a.env, a.binish, a.verdict)]
+    if not a.all:
+        found = [s for s in found if s["cells"]]
+    if a.json:
+        print(json.dumps([{"name": s["name"], "stamp": s["stamp"], "verdict": s["verdict"],
+                           "why": s["why"], "cells": len(s["cells"])} for s in found]))
+        return 0
+    for s in found:
+        render(s, a.verbose)
+    print(f"\n{len(found)} series under {RUNS}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

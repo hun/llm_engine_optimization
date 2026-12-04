@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Profile one engine run with rocprofv3 and print where the kernel time went, or diff two such runs.
+
+    leo-rocprof run OUTDIR -- rustingstrata bench --model M --gpu --pp 4096 --tg 0 --reps 1
+    leo-rocprof show OUTDIR [--top 25]                # per-kernel table of one profile
+    leo-rocprof diff BASE_OUTDIR NEW_OUTDIR [--top 25] # per-kernel ms before/after, largest change first
+
+`run` wraps `rocprofv3 --kernel-trace --stats` and writes into OUTDIR (keep it under runs/, not
+/tmp). `show` and `diff` read the `*kernel_stats.csv` that rocprofv3 writes; an OUTDIR may also be
+that CSV itself. rocprofv3's kernel trace does not contain hipMemcpyAsync, so the time a run spends
+staging weights to the card is not in these tables; compare wall time from leo-ab for that. The trace
+also slows a decode loop several-fold (about 7x on Qwen4-35B-A3B HIP), so per-kernel durations are
+usable but the gaps between kernels are not: a wait for the host (a CPU worker's handshake, a spin on
+moe_combine) reads far longer than it takes untraced. Time those from the engine's own clock.
+"""
+import argparse, csv, subprocess, sys
+from pathlib import Path
+
+
+def stats(p):
+    p = Path(p)
+    if p.is_dir():
+        found = sorted(p.rglob("*kernel_stats.csv"))
+        if not found:
+            sys.exit(f"leo-rocprof: no *kernel_stats.csv under {p}")
+        p = found[-1]
+    out = {}
+    for r in csv.DictReader(open(p)):
+        out[r["Name"]] = (int(r["Calls"]), int(r["TotalDurationNs"]) / 1e6)
+    return out
+
+
+def show(a):
+    s = stats(a.outdir)
+    tot = sum(ms for _, ms in s.values())
+    print(f"{'ms':>10} {'%':>6} {'calls':>8} {'us/call':>9}  kernel   (total {tot:.1f} ms)")
+    for name, (n, ms) in sorted(s.items(), key=lambda kv: -kv[1][1])[:a.top]:
+        print(f"{ms:10.1f} {100 * ms / tot:6.1f} {n:8d} {1000 * ms / n:9.1f}  {name[:90]}")
+
+
+def diff(a):
+    b, n = stats(a.base), stats(a.new)
+    tb, tn = sum(v[1] for v in b.values()), sum(v[1] for v in n.values())
+    rows = []
+    for k in set(b) | set(n):
+        mb, mn = b.get(k, (0, 0.0))[1], n.get(k, (0, 0.0))[1]
+        rows.append((mn - mb, k, mb, mn, b.get(k, (0, 0))[0], n.get(k, (0, 0))[0]))
+    print(f"total kernel time {tb:.1f} -> {tn:.1f} ms ({(tn - tb) / tb * 100:+.1f}%)")
+    print(f"{'base ms':>10} {'new ms':>10} {'delta':>9} {'calls':>13}  kernel")
+    for d, k, mb, mn, cb, cn in sorted(rows, key=lambda r: -abs(r[0]))[:a.top]:
+        print(f"{mb:10.1f} {mn:10.1f} {d:+9.1f} {cb:>6}/{cn:<6}  {k[:90]}")
+
+
+def run(a):
+    out = Path(a.outdir)
+    if str(out.resolve()).startswith("/tmp/"):
+        print("leo-rocprof: note, /tmp is RAM on this machine; traces of long runs are large", file=sys.stderr)
+    out.mkdir(parents=True, exist_ok=True)
+    cmd = a.cmd[1:] if a.cmd and a.cmd[0] == "--" else a.cmd
+    r = subprocess.run(["rocprofv3", "--kernel-trace", "--stats", "-f", "csv", "-d", str(out), "-o", "run", "--", *cmd])
+    if r.returncode == 0:
+        a.top = 25
+        show(a)
+    return r.returncode
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 epilog=__doc__.split("\n", 2)[2])
+    sp = ap.add_subparsers(dest="cmd_", required=True)
+    r = sp.add_parser("run"); r.add_argument("outdir"); r.add_argument("cmd", nargs=argparse.REMAINDER)
+    s = sp.add_parser("show"); s.add_argument("outdir"); s.add_argument("--top", type=int, default=25)
+    d = sp.add_parser("diff"); d.add_argument("base"); d.add_argument("new"); d.add_argument("--top", type=int, default=25)
+    a = ap.parse_args()
+    return {"run": run, "show": show, "diff": diff}[a.cmd_](a) or 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

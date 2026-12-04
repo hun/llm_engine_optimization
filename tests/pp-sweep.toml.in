@@ -1,0 +1,16 @@
+name = "stub-pp-sweep"
+mode = "bench"
+model = "@DIR@/m.gguf"
+bin = "@DIR@/stub-engine"
+args = ["--gpu"]
+rounds = 2
+cache_dir = "@DIR@/fakecache/rusting_strata"
+preflight = ["--max-tmpfs-mb", "100000"]
+[[arm]]
+label = "small"
+args = ["--pp", "512"]
+env = {STUB_DECODE = "50"}
+[[arm]]
+label = "large"
+args = ["--pp", "4096"]
+env = {STUB_DECODE = "50"}

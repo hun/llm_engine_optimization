@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# Keep one release binary per commit, so comparing two versions needs no rebuild and no checkout.
+#
+#   leo-bin build ~/git_extern/RustingStrata origin/main     # clean build of a commit; prints the binary path
+#   leo-bin snap  ~/git_extern/RustingStrata/.claude/worktrees/kv-stage   # build a working tree as it is
+#   leo-bin ls                                              # what is cached
+#   B=$(leo-bin build ~/git_extern/RustingStrata 5a065e5 | tail -1)
+#
+# `build` checks the commit out in one build worktree per repo ($LEO_BUILD/<repo>/wt, default
+# ~/.cache/leo-build) with its own target dir, so successive commits build incrementally and no
+# tree you work in is touched. It shows up in `git worktree list` as leo-build.
+# `snap` builds a tree in place with its own target dir. Uncommitted changes to tracked files are
+# allowed: the cache key gets the hash of `git diff HEAD`, and the diff is saved beside the binary.
+# Untracked files are not part of the key.
+#
+# Binaries go to $LEO_BINS/<repo>/<sha12>[-d<diffhash>][-a<argshash>]/<bin> (default bins/ in this
+# repo) with leo-bin.json, which leo-ab puts into every result as provenance. A key that already
+# exists is not built again. Nothing goes to /tmp: it is RAM on this machine.
+# Cargo arguments go after `--`, e.g. `-- --features foo`; they are part of the key.
+set -euo pipefail
+
+HERE=$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
+BINS=${LEO_BINS:-$HERE/../bins}
+BUILD=${LEO_BUILD:-$HOME/.cache/leo-build}
+BIN_NAME=${LEO_BIN_NAME:-rustingstrata}
+
+usage() { sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+
+store() {  # store TREE SHA DIRTYHASH TARGETDIR BUILD_S CARGO_ARGS...
+  local tree=$1 sha=$2 dh=$3 tdir=$4 secs=$5; shift 5
+  local repo key ah dir
+  repo=$(basename "$(git -C "$tree" rev-parse --path-format=absolute --git-common-dir | sed 's#/\.git$##')")
+  key=${sha:0:12}
+  [ -n "$dh" ] && key="$key-d$dh"
+  if [ $# -gt 0 ]; then ah=$(printf '%s\n' "$@" | sha256sum | cut -c1-8); key="$key-a$ah"; fi
+  dir=$BINS/$repo/$key
+  mkdir -p "$dir"
+  cp "$tdir/release/$BIN_NAME" "$dir/$BIN_NAME"
+  [ -n "$dh" ] && git -C "$tree" diff HEAD > "$dir/diff.patch"
+  cat > "$dir/leo-bin.json" <<EOF
+{"repo": "$repo", "tree": "$tree", "commit": "$sha", "subject": $(git -C "$tree" log -1 --format=%s "$sha" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read().strip()))'), "dirty_diff": "${dh}", "cargo_args": "$*", "built_at": "$(date -Iseconds)", "build_s": $secs, "rustc": "$(rustc --version)"}
+EOF
+  echo "$dir/$BIN_NAME"
+}
+
+key_dir() {  # key_dir TREE SHA DIRTYHASH CARGO_ARGS... -> cached dir or nothing
+  local tree=$1 sha=$2 dh=$3; shift 3
+  local repo key
+  repo=$(basename "$(git -C "$tree" rev-parse --path-format=absolute --git-common-dir | sed 's#/\.git$##')")
+  key=${sha:0:12}
+  [ -n "$dh" ] && key="$key-d$dh"
+  [ $# -gt 0 ] && key="$key-a$(printf '%s\n' "$@" | sha256sum | cut -c1-8)"
+  [ -x "$BINS/$repo/$key/$BIN_NAME" ] && echo "$BINS/$repo/$key"
+  return 0
+}
+
+cmd=${1:-}; [ -n "$cmd" ] || usage 1; shift
+case "$cmd" in
+  build)
+    [ $# -ge 2 ] || usage 1
+    repo_dir=$(readlink -f "$1"); rev=$2; shift 2; [ "${1:-}" = -- ] && shift
+    sha=$(git -C "$repo_dir" rev-parse --verify "$rev^{commit}")
+    if hit=$(key_dir "$repo_dir" "$sha" "" "$@") && [ -n "$hit" ]; then echo "cached: $hit" >&2; echo "$hit/$BIN_NAME"; exit 0; fi
+    name=$(basename "$(git -C "$repo_dir" rev-parse --path-format=absolute --git-common-dir | sed 's#/\.git$##')")
+    wt=$BUILD/$name/wt; tdir=$BUILD/$name/target
+    mkdir -p "$BUILD/$name"
+    if [ ! -d "$wt" ]; then
+      git -C "$repo_dir" worktree add --detach "$wt" "$sha" >&2
+    else
+      [ -z "$(git -C "$wt" status --porcelain -uno)" ] || { echo "leo-bin: $wt has changes; it is leo-bin's own tree, reset it" >&2; exit 1; }
+      git -C "$wt" checkout -q --detach "$sha"
+    fi
+    t0=$(date +%s)
+    (cd "$wt" && CARGO_TARGET_DIR=$tdir cargo build --release --bin "$BIN_NAME" "$@") >&2
+    store "$wt" "$sha" "" "$tdir" $(( $(date +%s) - t0 )) "$@" ;;
+  snap)
+    [ $# -ge 1 ] || usage 1
+    tree=$(readlink -f "$1"); shift; [ "${1:-}" = -- ] && shift
+    sha=$(git -C "$tree" rev-parse HEAD)
+    dh=""
+    [ -n "$(git -C "$tree" status --porcelain -uno)" ] && dh=$(git -C "$tree" diff HEAD | sha256sum | cut -c1-8)
+    if hit=$(key_dir "$tree" "$sha" "$dh" "$@") && [ -n "$hit" ]; then echo "cached: $hit" >&2; echo "$hit/$BIN_NAME"; exit 0; fi
+    tdir=${CARGO_TARGET_DIR:-$tree/target}
+    case "$(readlink -f "$tdir")" in /tmp/*) echo "leo-bin: target dir $tdir is on /tmp (RAM); build elsewhere" >&2; exit 1 ;; esac
+    t0=$(date +%s)
+    (cd "$tree" && CARGO_TARGET_DIR=$tdir cargo build --release --bin "$BIN_NAME" "$@") >&2
+    store "$tree" "$sha" "$dh" "$tdir" $(( $(date +%s) - t0 )) "$@" ;;
+  ls)
+    python3 - "$BINS"/*/*/leo-bin.json <<'EOF'
+import json, os, sys
+for p in sys.argv[1:]:
+    if not os.path.exists(p):
+        continue
+    m = json.load(open(p))
+    state = "dirty " + m["dirty_diff"] if m["dirty_diff"] else "clean"
+    print(f'{m["repo"]:16s} {m["commit"][:12]} {state:15s} {m["built_at"][:16]}  {m["subject"][:60]}  {os.path.dirname(p)}')
+EOF
+    ;;
+  -h|--help) usage ;;
+  *) usage 1 ;;
+esac

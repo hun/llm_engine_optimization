@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+# Fake engine for the leo-ab tests: `bench ... --json-out P` and `serve --addr H:P`. Decode speed from STUB_DECODE,
+# chunk from STUB_CHUNK. It overwrites the routing profile and adds a kernel in its cache dir, which the
+# tests check do not leak into and do reach the real cache respectively.
+import json, os, random, sys, time, http.server
+a = sys.argv[1:]; sub = a[0]
+def opt(f, d=None): return a[a.index(f) + 1] if f in a else d
+dec = float(os.environ.get("STUB_DECODE", "50"))
+jit = float(os.environ.get("STUB_JITTER", "0.02"))   # relative spread of the reported speeds; 0 makes them exact
+cache = os.path.join(os.environ["XDG_CACHE_HOME"], "rusting_strata")
+open(os.path.join(cache, "inkling2-profile-test.f32"), "w").write("mutated")      # must not leak out
+# A real code object (recorded from a gfx1201 build) when the test has one, so leo-kernel can read it.
+src = os.environ.get("STUB_KERNEL")
+if src:
+    open(os.path.join(cache, f"new{int(dec)}.amdgcn"), "wb").write(open(src, "rb").read())
+else:
+    open(os.path.join(cache, f"new{int(dec)}.amdgcn"), "w").write("kernel")        # must be promoted
+if sub == "bench":
+    card = os.environ.get("LEO_VRAM_CARD")
+    if os.environ.get("STUB_VRAM_MB") and card:
+        open(os.path.join(card, "mem_info_vram_used"), "w").write(str(int(os.environ["STUB_VRAM_MB"]) * 1048576))
+    if os.environ.get("STUB_FALLBACK"):
+        print("[00:00:00] inkling2: GPU prefill failed (out of memory: 120 MiB requested with 3011 MiB of VRAM free would cut into the 3000 MiB --vram-margin); falling back to host chunk path", flush=True)
+    time.sleep(0.5)
+    if os.environ.get("STUB_VRAM_MB") and card:
+        time.sleep(1.0)
+    if os.environ.get("STUB_NO_JSON"):
+        print("pp 512 ok"); sys.exit(0)
+    rec = {"schema": "strata.bench.v1", "backend": "hip", "model": {"path": opt("--model"), "name": "m"},
+           "ctx": int(opt("--pp", 512)) + 3584, "chunk": int(os.environ.get("STUB_CHUNK", opt("--chunk", 2048))), "kv": "q8", "mtp": 0, "tg": 64, "reps": 1,
+           "results": [{"pp": int(opt("--pp", 512)), "prefill_tok_s": {"mean": round(800 * random.uniform(1 - jit, 1 + jit), 1)},
+                        "decode_tok_s": {"mean": round(dec * random.uniform(1 - jit, 1 + jit), 1)}}]}
+    open(opt("--json-out"), "w").write(json.dumps(rec) + "\n")
+    print("pp 512 ok")
+    if os.environ.get("STUB_VRAM_MB") and card:
+        open(os.path.join(card, "mem_info_vram_used"), "w").write(str(1000 * 1048576))
+else:
+    host, port = opt("--addr").split(":")
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *x): pass
+        def do_GET(self):
+            self.send_response(200); self.end_headers(); self.wfile.write(b'{"data":[]}')
+        def do_POST(self):
+            n = int(self.headers["Content-Length"]); body = json.loads(self.rfile.read(n))
+            pt = len(body["messages"][0]["content"]) // 5
+            time.sleep(pt / 20000)
+            self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
+            text = os.environ.get("STUB_REPLY", "x")
+            for i in range(10):
+                self.wfile.write(('data: ' + json.dumps({"choices": [{"delta": {"content": text}}]}) + '\n\n').encode())
+                time.sleep(1 / dec)
+            self.wfile.write(('data: ' + json.dumps({"choices": [], "usage": {"prompt_tokens": pt, "completion_tokens": 10}}) + '\n\n').encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+    time.sleep(1)
+    http.server.HTTPServer((host, int(port)), H).serve_forever()

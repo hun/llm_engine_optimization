@@ -1,0 +1,16 @@
+name = "stub-margin"
+mode = "bench"
+model = "@DIR@/m.gguf"
+bin = "@DIR@/stub-engine"
+args = ["--gpu", "--pp", "512"]
+rounds = 2
+vram_margin_mb = 3000
+sample_s = 0.1
+cache_dir = "@DIR@/fakecache/rusting_strata"
+preflight = ["--max-tmpfs-mb", "100000"]
+[[arm]]
+label = "small"
+env = {STUB_DECODE = "50", STUB_VRAM_MB = "12000"}
+[[arm]]
+label = "big"
+env = {STUB_DECODE = "50", STUB_VRAM_MB = "14000"}

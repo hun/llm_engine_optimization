@@ -1,0 +1,21 @@
+# One kernel's variant, same binary: does STRATA_DS_FAST_KERNELS=1 pay on Inkling 2 prefill?
+# Both arms run the same binary; the switch picks ink_attn_prefill_128_kp16 over the plain 4-query
+# kernel, which is the 256-VGPR / 22-spill-slot code object leo-kernel reports. See
+# docs/KERNEL-WORKFLOW.md. A real source file as the prompt, because bench's filler routes few experts.
+name = "attn-kp16"
+mode = "bench"
+model = "~/models/inkling-UD-Q4_K_XL/Inkling-2-Mini-UD-Q4_K_XL.gguf"
+bin = "~/git_extern/RustingStrata/target/release/rustingstrata"
+args = ["--gpu", "--backend", "hip", "--pp", "4096,32768", "--tg", "64", "--reps", "1",
+        "--ctx", "131072", "--kv", "f16", "--mtp", "0", "--chunk", "4096", "--vram-margin", "3000",
+        "--prompt-file", "~/git_extern/RustingStrata/src/serve.rs"]
+rounds = 3                              # a kernel gain is expected under 5 %: three rounds, not two
+profile = "current"
+kernel_resources = true                 # each cell stores its kernels' VGPR/LDS/spill summary
+
+[[arm]]
+label = "generic"
+
+[[arm]]
+label = "kp16"
+env = { STRATA_DS_FAST_KERNELS = "1" }

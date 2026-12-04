@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""Time prefill and decode of an OpenAI-compatible server from the client side, one request per size.
+
+    leo-harness --port 8083 --sizes 500,8000,32000 --out runs/x/serve.jsonl --label main
+    leo-harness --port 8083 --sizes 500,8000 --prompt-file prompts/code.txt --out ...
+
+The first size is a warm-up and is marked `"warmup": true`; leo-ab leaves it out of the summary.
+Every request is greedy (temperature 0), thinking off, `max_tokens` replies, streamed with usage,
+so RustingStrata's serve and Strata's serve get byte-identical requests. Prefill is prompt tokens
+over time to first token, decode is (completion tokens - 1) over first-to-last token.
+
+The prompt is a filler paragraph repeated to size, or `--prompt-file` repeated or cut to size.
+Filler prose routes few experts and gives drafters an easy repeat, so a drafter or expert-cache
+change wants a real prompt file. The first request is sized with `--chars-per-token` (calibrated on
+the filler); the sizes after it use the ratio the server reported for the warm-up, so a code prompt
+lands near its target. The record holds the server's own `prompt_tokens`.
+"""
+import argparse, hashlib, json, sys, time, urllib.request
+
+FILLER = ("Strata runs a mixture-of-experts model on one graphics card plus system RAM, keeping the "
+          "most-used experts in RAM and reading the rest from the model files. This paragraph exists "
+          "only to make a prompt long enough to measure prefill speed on this machine. ")
+
+
+def build(size, base, chars_per_token):
+    need = int(size * chars_per_token)
+    body = (base * (need // len(base) + 1))[:need]
+    return f"Section {size} of a long-context test.\n\n{body}\n\nIn one sentence, summarize the text above."
+
+
+def one(port, text, max_tokens, timeout):
+    req = {"model": "x", "messages": [{"role": "user", "content": text}], "max_tokens": max_tokens,
+           "reasoning_effort": "none", "chat_template_kwargs": {"enable_thinking": False},
+           "temperature": 0, "stream": True, "stream_options": {"include_usage": True}}
+    r = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", json.dumps(req).encode(),
+                               {"Content-Type": "application/json"})
+    t0 = time.time(); tf = tl = None; n = 0; usage = None; reply = ""
+    with urllib.request.urlopen(r, timeout=timeout) as resp:
+        for line in resp:
+            line = line.decode().strip()
+            if not line.startswith("data:") or line == "data: [DONE]":
+                continue
+            d = json.loads(line[5:])
+            if d.get("usage"):
+                usage = d["usage"]
+            for c in d.get("choices", []):
+                dl = c.get("delta", {})
+                s = (dl.get("content") or "") + (dl.get("reasoning_content") or "")
+                if s:
+                    now = time.time(); tf = tf or now; tl = now; n += 1; reply += s
+    pt = usage.get("prompt_tokens") if usage else None
+    ct = usage.get("completion_tokens", n) if usage else n
+    cached = ((usage or {}).get("prompt_tokens_details") or {}).get("cached_tokens")
+    return {"prompt_tokens": pt, "cached_tokens": cached, "completion_tokens": ct, "chunks": n,
+            "ttft_s": round(tf - t0, 3) if tf else None,
+            "decode_s": round(tl - tf, 3) if tf else None,
+            "prefill_tps": round(pt / (tf - t0), 1) if pt and tf else None,
+            "decode_tps": round((ct - 1) / (tl - tf), 2) if tf and tl > tf else None,
+            "reply": reply[:200], "reply_full": reply}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--port", type=int, required=True)
+    ap.add_argument("--sizes", required=True, help="comma-separated prompt sizes in tokens; the first is a warm-up")
+    ap.add_argument("--out", required=True, help="JSONL file to append to")
+    ap.add_argument("--label", default="")
+    ap.add_argument("--max-tokens", type=int, default=64)
+    ap.add_argument("--prompt-file")
+    ap.add_argument("--chars-per-token", type=float, default=4.886)
+    ap.add_argument("--timeout", type=int, default=3600)
+    ap.add_argument("--fingerprint", action="store_true",
+                    help="record a hash of each full reply; an A/B compares arms by it")
+    a = ap.parse_args()
+    base = open(a.prompt_file).read() if a.prompt_file else FILLER
+    sizes = [int(s) for s in a.sizes.split(",") if s]
+    cpt = a.chars_per_token
+    with open(a.out, "a") as out:
+        for i, size in enumerate(sizes):
+            text = build(size, base, cpt)
+            got = one(a.port, text, a.max_tokens, a.timeout)
+            if a.fingerprint:
+                full = got.get("reply_full", "")
+                got["reply_fp"] = hashlib.sha256(full.encode()).hexdigest()[:16]
+                got["reply_chars"] = len(full)
+                del got["reply_full"]
+            rec = {"label": a.label, "target": size, "warmup": i == 0, "chars_per_token": round(cpt, 3), **got}
+            if i == 0 and rec["prompt_tokens"]:
+                # Code tokenizes at ~3 chars a token, the filler at ~4.9: measure it on the warm-up so a
+                # large target does not overrun the server's context.
+                cpt = len(text) / rec["prompt_tokens"]
+            line = json.dumps(rec)
+            print(line, flush=True)
+            out.write(line + "\n"); out.flush()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

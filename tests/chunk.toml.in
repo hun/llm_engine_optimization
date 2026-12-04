@@ -1,0 +1,11 @@
+name = "stub-chunk"
+model = "@DIR@/m.gguf"
+bin = "@DIR@/stub-engine"
+rounds = 2
+cache_dir = "@DIR@/fakecache/rusting_strata"
+preflight = ["--max-tmpfs-mb", "100000"]
+[[arm]]
+label = "base"
+[[arm]]
+label = "other"
+env = {STUB_CHUNK = "4096"}

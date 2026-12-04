@@ -1,0 +1,16 @@
+name = "stub-serve"
+mode = "serve"
+model = "@DIR@/m.gguf"
+bin = "@DIR@/stub-engine"
+port = 8097
+sizes = [100, 2000, 8000]
+rounds = 2
+load_timeout = 30
+cache_dir = "@DIR@/fakecache/rusting_strata"
+preflight = ["--max-tmpfs-mb", "100000", "--ports", "8097"]
+[[arm]]
+label = "rs"
+env = {STUB_DECODE = "40"}
+[[arm]]
+label = "other-cmd"
+cmd = ["env", "STUB_DECODE=80", "@DIR@/stub-engine", "serve", "--addr", "127.0.0.1:8097"]

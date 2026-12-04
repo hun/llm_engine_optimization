@@ -1,0 +1,19 @@
+name = "stub-replies"
+mode = "serve"
+model = "@DIR@/m.gguf"
+bin = "@DIR@/stub-engine"
+port = 8098
+sizes = [100, 2000]
+rounds = 2
+load_timeout = 30
+cache_dir = "@DIR@/fakecache/rusting_strata"
+preflight = ["--max-tmpfs-mb", "100000", "--ports", "8098"]
+[[arm]]
+label = "base"
+env = {STUB_DECODE = "40", STUB_REPLY = "alpha"}
+[[arm]]
+label = "fast"
+env = {STUB_DECODE = "80", STUB_REPLY = "alpha"}
+[[arm]]
+label = "corrupt"
+env = {STUB_DECODE = "80", STUB_REPLY = "beta"}

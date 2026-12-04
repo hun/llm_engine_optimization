@@ -1,0 +1,19 @@
+# Two commits of the engine, same flags. Build the binaries first (cached per commit):
+#   leo-bin build ~/git_extern/RustingStrata origin/main
+#   leo-bin snap  ~/git_extern/RustingStrata/.claude/worktrees/kv-stage
+# and put the printed paths into the arms.
+name = "main-vs-kv-stage"
+mode = "bench"
+model = "~/models/Inkling-2-Mini-UD-Q4_K_XL.gguf"
+args = ["--gpu", "--backend", "hip", "--pp", "512,4096", "--tg", "64", "--reps", "1", "--chunk", "2048"]
+env = { STRATA_INK_PIN = "1", STRATA_DS_GPU_EXPERTS = "9" }   # fixed weight budget: the desktop's VRAM use must not move it
+rounds = 2
+profile = "current"
+
+[[arm]]
+label = "main"
+bin = "~/Projects/llm_engine_optimization/bins/RustingStrata/REPLACE_main/rustingstrata"
+
+[[arm]]
+label = "kv-stage"
+bin = "~/Projects/llm_engine_optimization/bins/RustingStrata/REPLACE_branch/rustingstrata"

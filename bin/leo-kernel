@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+"""Resource check for the gfx kernels an A/B compiled: VGPRs, LDS, spills and occupancy steps.
+
+    leo-kernel                          # every *.amdgcn under the engine cache dir
+    leo-kernel kern1.amdgcn kern2.amdgcn
+    leo-kernel --json DIR
+    leo-kernel --only-spilled DIR       # names with a VGPR spill or private (scratch) bytes
+
+The numbers come from the code object's AMDHSA metadata note, which every clang/HIP build writes;
+nothing is disassembled, so a directory of a few hundred kernels takes a second. `leo-ab` points
+this at the kernels one cell compiled and stores the summary in the result.
+
+Why the thresholds: on gfx11xx/gfx1201 (RDNA 3/4) static allocation is 1536 VGPRs per SIMD in
+blocks of 24 with at most 16 wave slots, and a work-group may take at most 64 KiB of LDS of the
+128 KiB per WGP. Every 24-VGPR step above 96 costs a wave slot. On gfx942/gfx950 (CDNA) the
+second occupancy step is at 256 VGPRs and about 80 KiB of LDS. These are the ISA's limits, the
+same on every board that shares the target; they are not measured occupancy.
+"""
+import argparse, json, re, struct, sys
+from collections import Counter
+from pathlib import Path
+
+RDNA = re.compile(r"^gfx1[12]")
+CDNA = re.compile(r"^gfx9")
+GFX = re.compile(rb"gfx[0-9a-f]{3,4}")
+#: The per-kernel fields read out of the note; the rest (arguments, addresses) is not reported.
+FIELDS = ("vgpr_count", "sgpr_count", "vgpr_spill_count", "group_segment_fixed_size",
+          "private_segment_fixed_size", "wavefront_size")
+
+
+def msgpack(buf, i=0):
+    """One MessagePack value from ``buf`` at ``i``; returns (value, next_index)."""
+    b = buf[i]
+    i += 1
+    if b <= 0x7F:
+        return b, i
+    if b >= 0xE0:
+        return b - 0x100, i
+    if 0x80 <= b <= 0x8F:
+        return _map(buf, i, b & 0x0F)
+    if 0x90 <= b <= 0x9F:
+        return _array(buf, i, b & 0x0F)
+    if 0xA0 <= b <= 0xBF:
+        n = b & 0x1F  # fixstr: STOP at 0xBF; 0xC0 and up are other types (c0 is handled below)
+        return buf[i:i + n].decode("utf-8", "replace"), i + n
+    if b in (0xD4, 0xD5, 0xD6, 0xD7, 0xD8):
+        return (None if b == 0xD4 else False), i  # fixext/skip: not written by the metadata
+    if b in (0xC4, 0xC5, 0xC6):
+        n = {0xC4: 1, 0xC5: 2, 0xC6: 4}[b]
+        size = int.from_bytes(buf[i:i + n], "big")
+        return buf[i + n:i + n + size].decode("utf-8", "replace"), i + n + size
+    if b == 0xC0:
+        return None, i
+    if b in (0xC2, 0xC3):
+        return b == 0xC3, i
+    if b in (0xCA, 0xCB):
+        fmt, n = ("<f", 4) if b == 0xCA else ("<d", 8)
+        return struct.unpack_from(fmt, buf, i)[0], i + n
+    if b in (0xCC, 0xCD, 0xCE, 0xCF):
+        n = {0xCC: 1, 0xCD: 2, 0xCE: 4, 0xCF: 8}[b]
+        return int.from_bytes(buf[i:i + n], "big"), i + n
+    if b in (0xD0, 0xD1, 0xD2, 0xD3):
+        n = {0xD0: 1, 0xD1: 2, 0xD2: 4, 0xD3: 8}[b]
+        return int.from_bytes(buf[i:i + n], "big", signed=True), i + n
+    if b in (0xD9, 0xDA, 0xDB):
+        n = {0xD9: 1, 0xDA: 2, 0xDB: 4}[b]
+        size = int.from_bytes(buf[i:i + n], "big")
+        i += n
+        return buf[i:i + size].decode("utf-8", "replace"), i + size
+    if b in (0xDC, 0xDD):
+        n = 2 if b == 0xDC else 4
+        size = int.from_bytes(buf[i:i + n], "big")
+        return _array(buf, i + n, size)
+    if b in (0xDE, 0xDF):
+        n = 2 if b == 0xDE else 4
+        size = int.from_bytes(buf[i:i + n], "big")
+        return _map(buf, i + n, size)
+    raise ValueError(f"unhandled MessagePack tag 0x{b:02x} at {i - 1}")
+
+
+def _map(buf, i, n):
+    out = {}
+    for _ in range(n):
+        k, i = msgpack(buf, i)
+        out[k], i = msgpack(buf, i)
+    return out, i
+
+
+def _array(buf, i, n):
+    out = []
+    for _ in range(n):
+        v, i = msgpack(buf, i)
+        out.append(v)
+    return out, i
+
+
+def notes(path):
+    """The ELF notes of ``path``: [(name, type, descriptor bytes)]."""
+    b = Path(path).read_bytes()
+    if b[:4] != b"\x7fELF":
+        raise ValueError(f"{path}: not an ELF code object")
+    shoff, shentsize = struct.unpack_from("<Q", b, 0x28)[0], struct.unpack_from("<H", b, 0x3A)[0]
+    shnum, shstrndx = struct.unpack_from("<H", b, 0x3C)[0], struct.unpack_from("<H", b, 0x3E)[0]
+    sections = [struct.unpack_from("<IIQQQQIIQQ", b, shoff + i * shentsize) for i in range(shnum)]
+    names_at = sections[shstrndx][4]
+    out = []
+    for s in sections:
+        if s[1] != 7:  # SHT_NOTE
+            continue
+        off, size = s[4], s[5]
+        text = b[names_at:names_at + sections[shstrndx][5]]
+        name = text[s[0]:text.find(b"\0", s[0])].decode("utf-8", "replace")
+        i = off
+        while i < off + size:
+            namesz, descsz, ntype = struct.unpack_from("<III", b, i)
+            start = i + 12
+            nname = b[start:start + namesz].rstrip(b"\0").decode("utf-8", "replace")
+            dstart = start + ((namesz + 3) // 4) * 4
+            out.append((name, ntype, b[dstart:dstart + descsz]))
+            i = dstart + ((descsz + 3) // 4) * 4
+    return out
+
+
+def metadata(path):
+    """The AMDHSA metadata document of one code object (a dict), or None when the note is absent."""
+    for _, _, desc in notes(path):
+        try:
+            if desc[:1] and 0x80 <= desc[0] <= 0x8F:
+                doc = msgpack(desc)[0]
+            else:
+                continue
+        except (ValueError, IndexError, struct.error):
+            continue
+        if isinstance(doc, dict) and "amdhsa.kernels" in doc:
+            return doc
+    return None
+
+
+def arch_of(path, doc=None):
+    """The gfx target named in the metadata, else in the file's first 64 KiB; empty when unnamed."""
+    if doc:
+        target = str(doc.get("amdhsa.target") or "")
+        m = re.search(r"gfx[0-9a-f]{3,4}", target)
+        if m:
+            return m.group(0)
+    found = Counter(m.decode() for m in GFX.findall(Path(path).read_bytes()[:1 << 16]))
+    return found.most_common(1)[0][0] if found else ""
+
+
+def resources(name, k, gfx):
+    """One kernel's cost against its target's occupancy steps."""
+    def get(field):
+        try:
+            return int(k.get("." + field, 0))
+        except (TypeError, ValueError):
+            return 0
+    v, spill, lds = get("vgpr_count"), get("vgpr_spill_count"), get("group_segment_fixed_size") / 1024
+    private = get("private_segment_fixed_size")
+    row = {"name": name, "gfx": gfx, "vgpr": v, "sgpr": get("sgpr_count"), "vgpr_spill": spill,
+           "lds_kib": round(lds, 1), "private_bytes": private, "wave": get("wavefront_size"),
+           "spills": spill > 0 or private > 0, "over_lds_cap": False}
+    if RDNA.match(gfx):
+        step = -(-v // 24) * 24  # allocation granule
+        row["waves"] = min(16, 1536 // step) if step else 16
+        row["over_lds_cap"] = lds > 64
+    elif CDNA.match(gfx):
+        row["occupancy"] = 2 if v <= 256 and lds <= 80 else 1
+    return row
+
+
+def kernels_of(path):
+    """The kernels of one code object, from its metadata; empty with a message when it carries none."""
+    doc = metadata(path)
+    if doc is None:
+        print(f"leo-kernel: {path}: no AMDHSA metadata note", file=sys.stderr)
+        return []
+    gfx = arch_of(path, doc)
+    rows = []
+    for k in doc["amdhsa.kernels"]:
+        if isinstance(k, dict):
+            name = str(k.get(".name") or "")
+            if name:
+                rows.append(resources(name, k, gfx))
+    return rows
+
+
+def files(a):
+    roots = [Path(p).expanduser() for p in a.paths] or [Path(a.cache).expanduser()]
+    out = []
+    for p in roots:
+        if not p.exists():
+            sys.exit(f"leo-kernel: {p} does not exist")
+        found = sorted(p.rglob("*.amdgcn")) if p.is_dir() else [p]
+        out += [q for q in found if a.follow_links or not q.is_symlink()]
+    return out
+
+
+def one_per_name(rows):
+    """One row per kernel name: the cache holds a whole module per compiled variant, so the same kernel
+    appears once per variant. The worst variant is the one that bounds the launch."""
+    best = {}
+    for r in rows:
+        prev = best.get(r["name"])
+        rank = (r["spills"], r["vgpr"], r["lds_kib"])
+        if prev is None or rank > prev[0]:
+            best[r["name"]] = (rank, r)
+    return [r for _, r in best.values()]
+
+
+def show(rows, top):
+    if not rows:
+        print("no kernels")
+        return
+    uniq = one_per_name(rows)
+    by_target = Counter(r["gfx"] or "?" for r in rows)
+    gfx = rows[0]["gfx"] or "?"
+    rdna = bool(RDNA.match(gfx))
+    print(f"{len(uniq)} kernels ({len(rows)} descriptors over {dict(by_target)}); " +
+          ("1536 VGPRs/SIMD in 24-blocks, 16 wave slots, 64 KiB LDS per group" if rdna
+           else "second occupancy step at 256 VGPR / 80 KiB LDS"))
+    print(f"{'vgpr':>5} {'sgpr':>5} {'spill':>6} {'lds KiB':>8} {'waves' if rdna else 'occ':>6}  kernel")
+    spilled = [r for r in uniq if r["spills"]]
+    key = (lambda r: (not r["spills"], -r.get("waves", r.get("occupancy", 0)), -r["vgpr"]))
+    for r in sorted(uniq, key=key)[:top]:
+        step = r.get("waves", r.get("occupancy", "?"))
+        flag = " SPILL" if r["spills"] else (" LDS>64K" if r["over_lds_cap"] else "")
+        print(f"{r['vgpr']:5d} {r['sgpr']:5d} {r['vgpr_spill']:6d} {r['lds_kib']:8.1f} {step:>6}  {r['name'][:70]}{flag}")
+    if spilled:
+        print(f"\n{len(spilled)} with a spill or scratch bytes: " + ", ".join(r["name"] for r in spilled[:20]))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
+    ap.add_argument("paths", nargs="*", help="code objects or directories (default: the engine cache dir)")
+    ap.add_argument("--cache", default="~/.cache/rusting_strata", help="cache dir searched when no path is given")
+    ap.add_argument("--gfx", help="only kernels compiled for this target (default: the most common one)")
+    ap.add_argument("--json", action="store_true", help="one JSON object instead of the table")
+    ap.add_argument("--all", action="store_true", help="every descriptor, not one row per kernel name")
+    ap.add_argument("--only-spilled", action="store_true", help="names with a spill or scratch bytes, one per line")
+    ap.add_argument("--follow-links", action="store_true", help="include symlinked kernels (off: only what this tree built)")
+    ap.add_argument("--top", type=int, default=40)
+    a = ap.parse_args()
+    rows = [r for p in files(a) for r in kernels_of(p)]
+    targets = Counter(r["gfx"] or "?" for r in rows)
+    target = a.gfx or (targets.most_common(1)[0][0] if targets else "")
+    if not a.gfx and len(targets) > 1:
+        print(f"leo-kernel: {dict(targets)}; showing {target} (others: --gfx)", file=sys.stderr)
+    rows = [r for r in rows if (a.gfx and r["gfx"] == a.gfx) or (not a.gfx and r["gfx"] == target)]
+    if a.only_spilled:
+        for r in one_per_name(rows):
+            if r["spills"]:
+                print(f"{r['name']}\tv{r['vgpr']} spill={r['vgpr_spill']} private={r['private_bytes']}")
+        return 0
+    if a.json:
+        print(json.dumps({"gfx": target, "kernels": rows if a.all else one_per_name(rows)}))
+        return 0
+    show(rows, a.top)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,763 @@
+#!/usr/bin/env python3
+"""Interleaved A/B runs of an inference engine, with a noise floor, provenance and a quiet-machine check.
+
+    leo-ab run experiments/kv-grow.toml            # run it; results in runs/<name>/<stamp>/
+    leo-ab run experiments/kv-grow.toml --dry-run  # print the cells and commands, touch nothing
+    leo-ab resume runs/kv-grow/20261202-0710       # continue an aborted run where it stopped
+    leo-ab summary runs/kv-grow/20261202-0710      # print the table again
+    leo-cells --for experiments/kv-grow.toml       # what earlier series measured for these arms
+
+An experiment is a TOML file: one base configuration and two or more arms that each change it
+(environment, extra flags, or another binary). `examples/` has a bench and a serve one. Each
+(round, arm) pair is one cell, which is one engine process. Rounds alternate the arm order (ABBA),
+so drift over time, such as a warming SSD or a desktop that grows its VRAM, hits every arm alike.
+With two or more rounds the spread of the first arm across rounds is the noise floor, and a
+difference no larger than it is printed as within noise.
+
+Before each cell `leo-preflight` must pass (it waits up to `settle_s`, 300 s, for the previous
+process to release the card and for the 1-minute load to fall); otherwise the run stops and
+`resume` continues it. Each arm's binary is copied into the run dir at the start and the copy runs,
+so a build in the source tree during a series does not change what is measured. During a cell the card's VRAM
+is sampled every `sample_s` (2 s): the peak goes in the record, and the cell is stopped when free VRAM falls
+under `vram_watch_mb`. With `vram_margin_mb` the peak is also checked against the card's total minus that
+margin; a cell over it is reported with its headroom but kept in the medians, because its speed is valid.
+
+A cell whose engine log contains one of `invalid_markers` is invalid: the engine fell back to the CPU
+(an out-of-memory path) and exited 0 with a number that is not comparable. Such a cell is left out of the
+medians like a failed one and listed as INVALID; `invalid_markers = []` turns the check off.
+
+Each cell runs with its own XDG_CACHE_HOME. It links everything in the real cache except the
+engine's routing profiles (`*profile-*.f32`), which are copied in from one snapshot taken at the
+start (`profile = "current"`), left out (`"cold"`), or taken from a directory. Every arm starts
+from the same profile, and the user's own profile is not changed by the runs. Compiled kernels a
+cell adds are copied back to the real cache, so only the first cell of a new binary compiles.
+
+Keys beyond the defaults: `flag_ok` (names whose flags `bin bench --help` must list; exit 4 otherwise),
+`kernel_resources` (store each cell's VGPR/LDS/spill summary), `reply_check` (compare greedy replies
+between arms; default on). A serve arm whose reply text differs from the base arm's is named in the
+summary, because a faster arm that answers differently is not a like-for-like gain.
+
+Bench mode refuses to go on when two arms' `strata.bench.v1` records differ in a run-wide field
+(ctx, chunk, kv, mtp, tg, reps, backend, model) that no arm sets on its command line, and warns
+when two arms with different labels run byte-identical binaries with identical settings. A field the
+engine derives from an arm's flag counts as set by it, e.g. ctx from `--pp`.
+"""
+import argparse, datetime, hashlib, importlib.machinery, importlib.util, json, os, re, shlex, shutil, signal
+import statistics, subprocess, sys, threading, time, tomllib
+import urllib.request
+from pathlib import Path
+
+
+def _sibling(name):
+    """A module beside this script, loaded from its own file so it can stay CLI-first and small."""
+    loader = importlib.machinery.SourceFileLoader(f"leo_{name}", str(Path(__file__).resolve().parent / f"leo-{name}"))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(mod)
+    return mod
+
+
+cells_index = _sibling("cells")
+kernels = _sibling("kernel")
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent
+RUNS = Path(os.environ.get("LEO_RUNS", REPO / "runs"))
+# Another preflight command (the tests use a fake one so they do not depend on the machine).
+PREFLIGHT = os.environ.get("LEO_PREFLIGHT", str(HERE / "leo-preflight"))
+# A directory holding mem_info_vram_total and mem_info_vram_used instead of the card's sysfs node.
+VRAM_CARD = os.environ.get("LEO_VRAM_CARD")
+FIELDS = {"ctx": "--ctx", "chunk": "--chunk", "kv": "--kv", "mtp": "--mtp", "tg": "--tg",
+          "reps": "--reps", "backend": "--backend", "model": "--model"}
+
+
+def ex(p):
+    return Path(os.path.expanduser(str(p))) if p else None
+
+
+def load_exp(path):
+    with open(path, "rb") as f:
+        e = tomllib.load(f)
+    e.setdefault("mode", "bench")
+    e.setdefault("env", {})
+    e.setdefault("args", [])
+    e.setdefault("rounds", 2)
+    e.setdefault("profile", "current")
+    e.setdefault("cache_dir", "~/.cache/rusting_strata")
+    e.setdefault("port", 8083)
+    e.setdefault("sizes", [500, 8000, 32000])
+    e.setdefault("max_tokens", 64)
+    e.setdefault("load_timeout", 900)
+    e.setdefault("cell_timeout", 3600)
+    e.setdefault("settle_s", 300)
+    e.setdefault("vram_watch_mb", 1024)
+    e.setdefault("vram_margin_mb", None)
+    e.setdefault("sample_s", 2.0)
+    e.setdefault("invalid_markers", ["falling back to host chunk path", "runs on the CPU"])
+    e.setdefault("allow_differ", [])
+    e.setdefault("preflight", [])
+    e.setdefault("kernel_resources", False)
+    e.setdefault("flag_ok", [])
+    e.setdefault("flag_ok_timeout", 120)
+    e.setdefault("flag_ok_argv", None)
+    e.setdefault("reply_check", True)
+    if "name" not in e or len(e.get("arm", [])) < 2:
+        sys.exit("leo-ab: an experiment needs `name` and at least two [[arm]] tables")
+    labels = [a["label"] for a in e["arm"]]
+    if len(set(labels)) != len(labels):
+        sys.exit("leo-ab: arm labels must be unique")
+    return e
+
+
+def cells(e):
+    order = [a["label"] for a in e["arm"]]
+    out = []
+    for r in range(e["rounds"]):
+        for lab in (order if r % 2 == 0 else order[::-1]):
+            out.append((r + 1, lab))
+    return out
+
+
+def arm_of(e, label):
+    return next(a for a in e["arm"] if a["label"] == label)
+
+
+def command(e, arm, xdg, json_out=None):
+    """The argv and environment of one cell."""
+    if e["mode"] == "serve" and arm.get("cmd"):
+        # Another engine: the base env and args belong to the base binary and are not passed on.
+        env = {**arm.get("env", {}), "XDG_CACHE_HOME": str(xdg)}
+        argv = [os.path.expanduser(c) for c in arm["cmd"]]
+    else:
+        binp = arm.get("_frozen") or str(ex(arm.get("bin", e.get("bin"))))
+        model = str(ex(arm.get("model", e["model"])))
+        sub = "bench" if e["mode"] == "bench" else "serve"
+        env = {**e["env"], **arm.get("env", {}), "XDG_CACHE_HOME": str(xdg)}
+        argv = [binp, sub, "--model", model, *(os.path.expanduser(x) for x in [*e["args"], *arm.get("args", [])])]
+        if e["mode"] == "bench":
+            argv += ["--json-out", str(json_out)]
+        else:
+            argv += ["--addr", f"127.0.0.1:{arm.get('port', e['port'])}"]
+    return argv, env
+
+
+def shell(argv, env):
+    keep = {k: v for k, v in env.items() if k != "XDG_CACHE_HOME"}
+    return " ".join([*(f"{k}={shlex.quote(str(v))}" for k, v in keep.items()), *map(shlex.quote, argv)])
+
+
+def file_sha(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()[:16]
+
+
+def freeze_bins(e, rundir):
+    """Copy every arm's binary into the run dir once, so a build during the series cannot swap it.
+
+    The copy keeps its file name (the engine may look at it) under bin/<sha16>/; a resumed run
+    finds the copies already there. Returns {label: frozen path} and the source paths' provenance."""
+    frozen, provs = {}, {}
+    for a in e["arm"]:
+        if e["mode"] == "serve" and a.get("cmd"):
+            provs[a["label"]] = {"cmd": a["cmd"]}
+            continue
+        src = ex(a.get("bin", e.get("bin"))).resolve()
+        prov = provenance(src)
+        dst = rundir / "bin" / prov["sha256"] / src.name
+        if not dst.exists():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            if (src.parent / "leo-bin.json").exists():
+                shutil.copy2(src.parent / "leo-bin.json", dst.parent / "leo-bin.json")
+        frozen[a["label"]] = str(dst)
+        provs[a["label"]] = {**prov, "ran": str(dst)}
+    return frozen, provs
+
+
+def provenance(b):
+    p = {"bin": str(b), "sha256": file_sha(b),
+         "mtime": datetime.datetime.fromtimestamp(b.stat().st_mtime).isoformat(timespec="seconds")}
+    meta = b.parent / "leo-bin.json"
+    if meta.exists():
+        p["leo_bin"] = json.loads(meta.read_text())
+    else:
+        g = subprocess.run(["git", "-C", str(b.parent), "rev-parse", "HEAD"], capture_output=True, text=True)
+        if g.returncode == 0:
+            d = subprocess.run(["git", "-C", str(b.parent), "status", "--porcelain", "-uno"], capture_output=True, text=True)
+            p["git_head_of_tree"] = g.stdout.strip()
+            p["tree_dirty"] = bool(d.stdout.strip())
+            p["note"] = "binary not from leo-bin: it may not match the tree's HEAD"
+    return p
+
+
+def preflight(e, settle):
+    """Wait up to `settle` s for the check to pass. A 1-minute loadavg falls from 12 to 3 in about 83 s."""
+    deadline = time.time() + settle
+    said = None
+    while True:
+        r = subprocess.run([PREFLIGHT, "--json", *map(str, e["preflight"])], capture_output=True, text=True)
+        pf = json.loads(r.stdout)
+        if pf["ok"] or time.time() >= deadline:
+            return pf
+        if pf["reasons"] != said:
+            print(f"    waiting (up to {int(deadline - time.time())} s): {pf['reasons']}", flush=True)
+            said = pf["reasons"]
+        time.sleep(5)
+
+
+def vram_card():
+    if VRAM_CARD:
+        return Path(VRAM_CARD)
+    for d in sorted(Path("/sys/class/drm").glob("card*/device")):
+        if (d / "mem_info_vram_total").exists():
+            return d
+    return None
+
+
+def margin_limit(e, arm):
+    """The VRAM ceiling in MB (card total - vram_margin_mb), or None when no margin is set."""
+    margin = arm.get("vram_margin_mb", e.get("vram_margin_mb"))
+    card = vram_card()
+    if margin is None or not card:
+        return None
+    total = int((card / "mem_info_vram_total").read_text()) >> 20
+    return total - margin
+
+
+class Watch(threading.Thread):
+    """Samples card VRAM (and the pid's RSS when given) every `interval` s, starting at once; calls
+    `stop` once below the floor. `limit_mb` is recorded but does not stop the cell."""
+
+    def __init__(self, floor_mb, stop, pid=None, limit_mb=None, interval=2.0):
+        super().__init__(daemon=True)
+        self.card, self.floor, self.stop_cb, self.pid = vram_card(), floor_mb, stop, pid
+        self.limit, self.interval, self.total = limit_mb, interval, None
+        self.peak_vram = 0; self.peak_rss = 0; self.tripped = None; self.done = threading.Event()
+
+    def run(self):
+        if not self.card:
+            return
+        self.total = total = int((self.card / "mem_info_vram_total").read_text()) >> 20
+        while True:
+            used = int((self.card / "mem_info_vram_used").read_text()) >> 20
+            self.peak_vram = max(self.peak_vram, used)
+            if self.pid:
+                try:
+                    for line in open(f"/proc/{self.pid}/status"):
+                        if line.startswith("VmRSS:"):
+                            self.peak_rss = max(self.peak_rss, int(line.split()[1]) >> 10)
+                except OSError:
+                    pass
+            if total - used < self.floor and not self.tripped:
+                self.tripped = f"VRAM free {total - used} MB < {self.floor}"
+                self.stop_cb()
+            if self.done.wait(self.interval):
+                return
+
+
+def make_cache(cell, e, snapshot):
+    """XDG_CACHE_HOME for one cell: links to the real cache, private copies of the routing profiles."""
+    eng = ex(e["cache_dir"])
+    xdg = cell / "xdg"
+    xdg.mkdir(parents=True, exist_ok=True)
+    for ent in eng.parent.iterdir():
+        if ent.name != eng.name and not (xdg / ent.name).exists():
+            (xdg / ent.name).symlink_to(ent)
+    rs = xdg / eng.name
+    rs.mkdir(exist_ok=True)
+    if eng.exists():
+        for ent in eng.iterdir():
+            if not is_profile(ent.name) and not (rs / ent.name).exists():
+                (rs / ent.name).symlink_to(ent)
+    if snapshot:
+        for ent in snapshot.iterdir():
+            shutil.copy2(ent, rs / ent.name)
+    return xdg, rs
+
+
+def is_profile(name):
+    return "profile-" in name and name.endswith(".f32")
+
+
+def promote(rs, e):
+    """Copy kernels a cell compiled back into the real cache (content-addressed names, so safe)."""
+    eng = ex(e["cache_dir"])
+    for ent in rs.iterdir():
+        if ent.is_file() and not ent.is_symlink() and not is_profile(ent.name) and ent.suffix == ".amdgcn":
+            dst = eng / ent.name
+            if not dst.exists():
+                shutil.copy2(ent, dst)
+
+
+def kernel_summary(rs):
+    """What the kernels one cell compiled cost, as leo-kernel reads it; None when it compiled none.
+
+    The cell's cache symlinks the real cache, so a compiled kernel is a regular file there and an
+    inherited one is a link; only the regular files are new here."""
+    if not rs.exists():
+        return None
+    rows = [r for p in sorted(rs.iterdir()) if p.is_file() and not p.is_symlink() and p.suffix == ".amdgcn"
+            for r in kernels.kernels_of(p)]
+    if not rows:
+        return None
+    uniq = kernels.one_per_name(rows)
+    return {"gfx": rows[0]["gfx"], "count": len(uniq),
+            "spilled": sorted({r["name"] for r in uniq if r["spills"]}),
+            "min_waves": min((r.get("waves", r.get("occupancy")) for r in uniq
+                              if r.get("waves", r.get("occupancy"))), default=None)}
+
+
+def flag_check(e):
+    """Refuse flags the built binary does not know, before a cell is spent on its error.
+
+    `flag_ok` is the engine's own help output (`bin --help`); unknown is admitted and logged."""
+    flags = e["flag_ok"]
+    if not flags:
+        return None
+    binp = ex(e.get("bin"))
+    if not binp or not binp.exists():
+        print(f"note: flag_ok given but no base bin to ask; not checked", flush=True)
+        return None
+    probe = e.get("flag_ok_argv") or [str(binp), "bench", "--help"]
+    try:
+        r = subprocess.run(probe, capture_output=True, text=True, timeout=e["flag_ok_timeout"])
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"note: flag_ok could not run {probe[0]}: {exc}", flush=True)
+        return None
+    known = r.stdout + r.stderr
+    for arm in e["arm"]:
+        argv = [*e["args"], *arm.get("args", [])]
+        wanted = {argv[i] for i, a in enumerate(argv) if str(a).startswith("--") and "=" not in a}
+        missing = sorted(f for f in wanted if f not in known)
+        if missing:
+            return f"arm {arm['label']} passes flags the binary does not list: {', '.join(missing)}"
+    return None
+
+
+def take_snapshot(e, rundir):
+    mode = e["profile"]
+    if mode == "cold":
+        return None
+    snap = rundir / "profile-snapshot"
+    if snap.exists():
+        return snap
+    src = ex(e["cache_dir"]) if mode == "current" else ex(mode)
+    snap.mkdir()
+    if src.exists():
+        for ent in src.iterdir():
+            if is_profile(ent.name):
+                shutil.copy2(ent, snap / ent.name)
+    return snap
+
+
+def fallback(cell, markers):
+    """The first engine-log line that says the engine fell back to the CPU, or None."""
+    log = cell / "engine.log"
+    if not markers or not log.exists():
+        return None
+    for line in log.read_text(errors="replace").splitlines():
+        if any(m in line for m in markers):
+            return line.strip()[:200]
+    return None
+
+
+def vram_keys(w, limit):
+    out = {}
+    if limit is not None:
+        out["vram_limit_mb"] = limit
+        out["over_margin"] = w.peak_vram > limit
+    return out
+
+
+def run_bench(e, arm, cell, xdg):
+    json_out = cell / "bench.json"
+    argv, env = command(e, arm, xdg, json_out)
+    (cell / "cmd.sh").write_text(shell(argv, env) + "\n")
+    limit = margin_limit(e, arm)
+    with open(cell / "engine.log", "w") as log:
+        p = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, env={**os.environ, **env}, start_new_session=True)
+
+        def kill():
+            try:
+                os.killpg(p.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        w = Watch(e["vram_watch_mb"], kill, p.pid, limit, e["sample_s"]); w.start()
+        err = None
+        try:
+            p.wait(timeout=e["cell_timeout"])
+        except subprocess.TimeoutExpired:
+            kill(); p.wait(); err = f"timeout after {e['cell_timeout']} s"
+        w.done.set(); w.join()
+    err = err or w.tripped or (None if p.returncode == 0 else f"exit {p.returncode}")
+    if not err and not json_out.exists():
+        err = "no bench.json written"
+    rec = json.loads(json_out.read_text()) if json_out.exists() and not err else None
+    return {"error": err, "record": rec, "invalid": None if err else fallback(cell, e["invalid_markers"]),
+            "peak_vram_used_mb": w.peak_vram, "peak_rss_mb": w.peak_rss, **vram_keys(w, limit)}
+
+
+def svc(*a):
+    return subprocess.run(["svc", *a], capture_output=True, text=True)
+
+
+def run_serve(e, arm, cell, xdg, name):
+    # svc runs detached, so a relative cache dir would resolve against its own cwd, not this one.
+    argv, env = command(e, arm, Path(str(xdg)).resolve())
+    (cell / "cmd.sh").write_text(shell(argv, env) + "\n")
+    svc_name = f"leo-{name}-{arm['label']}"
+    svc("forget", svc_name)
+    # svc runs detached, so every relative path would land in its own cwd: make them absolute.
+    env = {k: (str(Path(v).resolve()) if k == "XDG_CACHE_HOME" else v) for k, v in env.items()}
+    full = ["env", *(f"{k}={v}" for k, v in env.items()), *argv]
+    s = svc("start", svc_name, "-l", str(cell / "engine.log"), "--", *full)
+    if s.returncode:
+        return {"error": f"svc start failed: {s.stderr.strip()}"}
+    limit = margin_limit(e, arm)
+    w = Watch(e["vram_watch_mb"], lambda: svc("stop", svc_name), None, limit, e["sample_s"]); w.start()
+    err = None; recs = []; port = arm.get("port", e["port"])
+    try:
+        deadline = time.time() + e["load_timeout"]
+        while True:
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=5)
+                break
+            except OSError:
+                pass
+            if svc("status", svc_name).returncode:
+                err = "server exited during load"; break
+            if time.time() > deadline:
+                err = f"not up after {e['load_timeout']} s"; break
+            time.sleep(5)
+        if not err:
+            out = cell / "serve.jsonl"
+            h = [str(HERE / "leo-harness"), "--port", str(port), "--sizes", ",".join(map(str, e["sizes"])),
+                 "--out", str(out), "--label", arm["label"], "--max-tokens", str(e["max_tokens"]),
+                 *(["--fingerprint"] if e["reply_check"] else [])]
+            if e.get("prompt_file"):
+                h += ["--prompt-file", str(ex(e["prompt_file"]))]
+            r = subprocess.run(h, capture_output=True, text=True, timeout=e["cell_timeout"])
+            if r.returncode:
+                err = f"harness failed: {r.stderr.strip()[-300:]}"
+            if out.exists():
+                recs = [json.loads(l) for l in out.read_text().splitlines() if l.strip()]
+    except subprocess.TimeoutExpired:
+        err = f"harness timeout after {e['cell_timeout']} s"
+    finally:
+        svc("stop", svc_name)
+        svc("forget", svc_name)
+        w.done.set(); w.join()
+    err = err or w.tripped
+    return {"error": err, "records": recs, "invalid": None if err else fallback(cell, e["invalid_markers"]),
+            "peak_vram_used_mb": w.peak_vram, **vram_keys(w, limit)}
+
+
+def metrics(c):
+    """Flat {metric: value} of one cell result."""
+    m = {}
+    if c.get("record"):
+        for r in c["record"]["results"]:
+            m[f"pp{r['pp']} prefill"] = r["prefill_tok_s"]["mean"]
+            m[f"pp{r['pp']} decode"] = r["decode_tok_s"]["mean"]
+        if "expert" in c["record"] and "hit_rate_pct" in c["record"]["expert"]:
+            m["expert hit %"] = c["record"]["expert"]["hit_rate_pct"]
+    for r in c.get("records") or []:
+        if not r.get("warmup"):
+            m[f"{r['target']} prefill"] = r["prefill_tps"]
+            m[f"{r['target']} decode"] = r["decode_tps"]
+    if c.get("peak_vram_used_mb"):
+        m["peak VRAM MB"] = c["peak_vram_used_mb"]
+    if c.get("vram_limit_mb") is not None:
+        m["VRAM headroom MB"] = c["vram_limit_mb"] - c.get("peak_vram_used_mb", 0)
+    if c.get("peak_rss_mb"):
+        m["peak RSS MB"] = c["peak_rss_mb"]
+    return m
+
+
+def mismatch(e, results):
+    """Run-wide bench fields that differ between cells although no arm sets them.
+
+    A field the engine derives from an arm's flags counts as set by the arm: `--pp` of 512 and
+    4096 makes ctx 4096 and 4224, and that is the experiment, not a mistake."""
+    allowed = set(e["allow_differ"])
+    for a in e["arm"]:
+        for f, flag in FIELDS.items():
+            if flag in a.get("args", []) or (f == "model" and "model" in a):
+                allowed.add(f)
+        if "--pp" in a.get("args", []):
+            allowed.add("ctx")
+    seen = {}
+    for c in results:
+        rec = c.get("record")
+        if not rec:
+            continue
+        for f in FIELDS:
+            v = rec["model"]["path"] if f == "model" else rec.get(f)
+            if f in allowed:
+                continue
+            if f in seen and seen[f][1] != v:
+                return f"{f}: {seen[f][0]} has {seen[f][1]}, {c['label']} has {v}"
+            seen.setdefault(f, (c["label"], v))
+    return None
+
+
+def same_binaries(e, provs):
+    out = []
+    arms = e["arm"]
+    for i in range(len(arms)):
+        for j in range(i + 1, len(arms)):
+            a, b = arms[i], arms[j]
+            pa, pb = provs.get(a["label"], {}), provs.get(b["label"], {})
+            if pa.get("sha256") and pa.get("sha256") == pb.get("sha256") and a.get("env", {}) == b.get("env", {}) \
+                    and a.get("args", []) == b.get("args", []) and a.get("model") == b.get("model"):
+                out.append(f"arms {a['label']} and {b['label']} run the same binary with the same settings (an A/A run?)")
+    return out
+
+
+def reply_lines(res, base):
+    """Arms whose greedy replies differ from the base arm's: a speed change that changed the text is not a gain."""
+    def prints(cell):
+        return {r["target"]: r.get("reply_fp") for r in (cell.get("records") or [])
+                if not r.get("warmup") and r.get("reply_fp")}
+
+    by_arm = {}
+    for c in res:
+        if c.get("error") or c.get("invalid"):
+            continue
+        for target, fp in prints(c).items():
+            by_arm.setdefault(c["label"], {}).setdefault(target, set()).add(fp)
+    ref = by_arm.get(base)
+    if not ref:
+        return []
+    out = []
+    for lab, got in by_arm.items():
+        if lab == base:
+            continue
+        differs = sorted(t for t, fps in got.items() if t in ref and fps != ref[t])
+        if differs:
+            out.append(f"- {lab}: greedy reply differs from {base} at {', '.join(map(str, differs))}: "
+                       f"not a like-for-like gain (check correctness before keeping it)")
+    return out
+
+
+def kernel_lines(res):
+    """Kernels a cell compiled that changed against the base cell, and anything spilled."""
+    got = [(c, c.get("kernels")) for c in res if c.get("kernels")]
+    if not got:
+        return []
+    out = []
+    for c, k in got:
+        if k.get("spilled"):
+            out.append(f"- round {c['round']} {c['label']}: kernels spill to scratch: {', '.join(k['spilled'][:8])}")
+    return out
+
+
+def clock_lines(res):
+    """Cells that ran under a different CPU governor or boost state than the first one: a moved variable."""
+    seen, out = None, []
+    for c in res:
+        clock = (c.get("preflight") or {}).get("clock")
+        if not clock or clock == "?/boost=na":
+            continue
+        if seen is None:
+            seen = (clock, c)
+            continue
+        if clock != seen[0]:
+            out.append(f"- round {c['round']} {c['label']}: CPU clock {clock} differs from round {seen[1]['round']} "
+                       f"{seen[1]['label']} {seen[0]}")
+    return out
+
+
+def summary(rundir):
+    e = load_exp(rundir / "experiment.toml")
+    res = [json.loads(l) for l in (rundir / "results.jsonl").read_text().splitlines() if l.strip()] \
+        if (rundir / "results.jsonl").exists() else []
+    labels = [a["label"] for a in e["arm"]]
+    vals = {lab: {} for lab in labels}
+    for c in res:
+        if c.get("error") or c.get("invalid"):
+            continue
+        for k, v in metrics(c).items():
+            if v is not None:
+                vals[c["label"]].setdefault(k, []).append(v)
+    keys = []
+    for lab in labels:
+        for k in vals[lab]:
+            if k not in keys:
+                keys.append(k)
+    base = labels[0]
+
+    def spread(v):
+        return (max(v) - min(v)) / statistics.median(v) * 100 if len(v) > 1 and statistics.median(v) else None
+
+    lines = [f"# {e['name']}  ({rundir})", "",
+             f"mode {e['mode']}, {e['rounds']} rounds, profile {e['profile']}; "
+             f"cells ok {sum(1 for c in res if not c.get('error') and not c.get('invalid'))} of {len(cells(e))}, "
+             f"failed {sum(1 for c in res if c.get('error'))}, invalid {sum(1 for c in res if c.get('invalid'))}", ""]
+    hdr = ["metric", f"{base} (median, spread)"] + [f"{lab} (median, vs {base})" for lab in labels[1:]]
+    lines += ["| " + " | ".join(hdr) + " |", "|" + "---|" * len(hdr)]
+    # An arm that varies the workload (pp, and ctx with it) measures different points, so its numbers
+    # are rows of its own: a comparison against the first arm would be across two workloads.
+    for k in keys:
+        b = vals[base].get(k, [])
+        bm = statistics.median(b) if b else None
+        noise = spread(b)
+        row = [k]
+        for lab in labels:
+            v = vals[lab].get(k, [])
+            if not v:
+                row.append("-"); continue
+            m = statistics.median(v)
+            if lab == base or bm is None:
+                s = spread(v)
+                row.append(f"{m:g}" + (f" (±{s:.1f}%)" if s is not None else ""))
+                continue
+            d = (m - bm) / bm * 100 if bm else 0
+            tag = "" if noise is None else (" within noise" if abs(d) <= noise else "")
+            row.append(f"{m:g} ({d:+.1f}%{tag})")
+        lines.append("| " + " | ".join(row) + " |")
+    own = [k for k in keys if not vals[base].get(k) and any(vals[lab].get(k) for lab in labels[1:])]
+    if own:
+        who = sorted({lab for lab in labels[1:] for k in own if vals[lab].get(k)})
+        lines += ["", f"{base} measured nothing for {', '.join(own)}; the value shown under "
+                      f"{', '.join(who)} is that arm's own point, not a comparison."]
+    if res and all(len(vals[base].get(k, [])) < 2 for k in keys):
+        lines += ["", f"Only one {base} cell succeeded: no noise floor. Use rounds >= 2."]
+    for c in res:
+        if c.get("error"):
+            lines.append(f"- round {c['round']} {c['label']}: FAILED, {c['error']}")
+    for c in res:
+        if c.get("invalid"):
+            lines.append(f"- round {c['round']} {c['label']}: INVALID, {c['invalid']}")
+    for c in res:
+        if c.get("over_margin"):
+            lines.append(f"- round {c['round']} {c['label']}: over the margin, "
+                         f"peak {c['peak_vram_used_mb']} MB > limit {c['vram_limit_mb']} MB")
+    lines += reply_lines(res, base)
+    lines += kernel_lines(res)
+    lines += clock_lines(res)
+    for w in (json.loads((rundir / "warnings.json").read_text()) if (rundir / "warnings.json").exists() else []):
+        lines.append(f"- warning: {w}")
+    text = "\n".join(lines) + "\n"
+    (rundir / "summary.md").write_text(text)
+    return text
+
+
+def progress(*a):
+    if shutil.which("progress"):
+        subprocess.run(["progress", *a], capture_output=True)
+
+
+def run(exp_path, dry, rundir=None):
+    e = load_exp(exp_path)
+    todo = cells(e)
+    if dry:
+        pf = subprocess.run([PREFLIGHT, *map(str, e["preflight"])], capture_output=True, text=True)
+        print(f"preflight now: {pf.stdout.strip()}")
+        print(f"{len(todo)} cells, mode {e['mode']}, profile {e['profile']}, results under {RUNS / e['name']}/<stamp>/")
+        for r, lab in todo:
+            argv, env = command(e, arm_of(e, lab), Path("<cell>/xdg"), Path("<cell>/bench.json"))
+            print(f"  round {r} {lab:12s} {shell(argv, env)}")
+        return 0
+    bad_flags = flag_check(e)
+    if bad_flags:
+        print(f"STOP: {bad_flags}. Fix the experiment; no cell was run.", flush=True)
+        return 4
+    if rundir is None:
+        rundir = RUNS / e["name"] / datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        rundir.mkdir(parents=True)
+        shutil.copy2(exp_path, rundir / "experiment.toml")
+        priors(exp_path)
+    resf = rundir / "results.jsonl"
+    done = set()
+    if resf.exists():
+        for l in resf.read_text().splitlines():
+            c = json.loads(l)
+            if not c.get("error"):
+                done.add((c["round"], c["label"]))
+    frozen, provs = freeze_bins(e, rundir)
+    for a in e["arm"]:
+        if a["label"] in frozen:
+            a["_frozen"] = frozen[a["label"]]
+    warns = same_binaries(e, provs)
+    (rundir / "warnings.json").write_text(json.dumps(warns))
+    for w in warns:
+        print(f"warning: {w}")
+    snap = take_snapshot(e, rundir)
+    left = [c for c in todo if c not in done]
+    print(f"{rundir}: {len(left)} of {len(todo)} cells to run")
+    progress("start", str(len(left)), f"ab-{e['name']}")
+    rc = 0
+    try:
+        for i, (r, lab) in enumerate(left):
+            arm = arm_of(e, lab)
+            pf = preflight(e, e["settle_s"] if i else 0)
+            if not pf["ok"]:
+                print(f"preflight failed before round {r} {lab}: {pf['reasons']}\nresume with: leo-ab resume {rundir}")
+                rc = 1; break
+            cell = rundir / "cells" / f"r{r}-{lab}"
+            if cell.exists():
+                shutil.rmtree(cell)
+            cell.mkdir(parents=True)
+            xdg, rs = make_cache(cell, e, snap)
+            t0 = time.time()
+            out = run_bench(e, arm, cell, xdg) if e["mode"] == "bench" else run_serve(e, arm, cell, xdg, e["name"])
+            keep = kernel_summary(rs) if e["kernel_resources"] and not out.get("error") else None
+            promote(rs, e)
+            if keep:
+                (cell / "kernels.json").write_text(json.dumps(keep) + "\n")
+            shutil.rmtree(xdg)
+            c = {"round": r, "label": lab, "wall_s": round(time.time() - t0, 1), "preflight": pf,
+                 "provenance": provs[lab], "env": arm.get("env", {}) if arm.get("cmd") else {**e["env"], **arm.get("env", {})},
+                 "cmd": (cell / "cmd.sh").read_text().strip(), "profile": e["profile"], **out}
+            c["failure"] = cells_index.classify(c.get("error"), c.get("invalid"))
+            if keep:
+                c["kernels"] = keep
+            with open(resf, "a") as f:
+                f.write(json.dumps(c) + "\n")
+            m = metrics(c)
+            tag = f"FAILED {c['error']}" if c["error"] else (f"INVALID: {c['invalid']}" if c.get("invalid") else "")
+            print(f"  round {r} {lab:12s} {tag} "
+                  + "  ".join(f"{k} {v}" for k, v in m.items()), flush=True)
+            progress("step")
+            mm = mismatch(e, [json.loads(l) for l in resf.read_text().splitlines()])
+            if mm:
+                f = mm.split(":", 1)[0]
+                print(f"STOP: arms differ in a field no arm sets ({mm}). Set it in the base args, "
+                      f"or list {f!r} in allow_differ if intended.")
+                rc = 3; break
+    finally:
+        progress("done")
+    print(summary(rundir))
+    return rc
+
+
+def priors(exp_path):
+    """Print what earlier series measured for this experiment's arms, before the first cell runs."""
+    try:
+        cells_index.for_experiment(exp_path)
+    except Exception as exc:  # the index is advice; a broken run directory must not stop a series
+        print(f"note: could not read earlier series: {exc}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 epilog=__doc__.split("\n", 2)[2])
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    r = sp.add_parser("run"); r.add_argument("experiment"); r.add_argument("--dry-run", action="store_true")
+    s = sp.add_parser("resume"); s.add_argument("rundir")
+    m = sp.add_parser("summary"); m.add_argument("rundir")
+    a = ap.parse_args()
+    if a.cmd == "run":
+        return run(Path(a.experiment), a.dry_run)
+    if a.cmd == "resume":
+        d = Path(a.rundir)
+        return run(d / "experiment.toml", False, d)
+    print(summary(Path(a.rundir)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

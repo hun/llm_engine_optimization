@@ -1,0 +1,22 @@
+# RustingStrata against Strata through their servers, with byte-identical client requests
+# (leo-harness). Strata's no-drafter tag needs --spec 2 internally; the tag carries that.
+name = "rs-vs-strata"
+mode = "serve"
+model = "~/models/UD-IQ4_XS-v3.1/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf"
+bin = "~/git_extern/RustingStrata/target/release/rustingstrata"
+args = ["--gpu", "--backend", "hip", "--ctx", "131072", "--kv", "q8", "--mtp", "0",
+        "--vram-margin", "3000", "--think", "false"]
+env = { STRATA_MLOCK_EXPERTS = "1" }
+sizes = [500, 8000, 32000, 64000, 120000]   # the first is a discarded warm-up
+rounds = 2
+load_timeout = 900
+preflight = ["--ports", "8081 8082 8083 8090"]
+
+[[arm]]
+label = "rusting"
+port = 8083
+
+[[arm]]
+label = "strata"
+port = 8082
+cmd = ["strata-serve", "ud-iq4_xs-nodraft-128k"]

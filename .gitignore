@@ -1,0 +1,9 @@
+# Run data and cached binaries: large, machine-specific, kept on disk but not in git.
+/runs/
+/bins/
+
+# Claude Code per-repo local settings and the install backups.
+/.claude/settings.local.json
+/.pre-ideas-*/
+
+__pycache__/
