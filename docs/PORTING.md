@@ -1,5 +1,11 @@
 # Port the leo tools to another GPU vendor
 
+Status: the four commits below are made (`a8da68c`, `014cf6b`, `5e66728`, `32d503c`). The NVIDIA
+paths are exercised by fixtures in `tests/` only; nothing here has run on an NVIDIA card. Two places
+differ from the plan as written, both named under the step that made them: the NVIDIA sampler is
+`nvidia-smi` rather than NVML (NVML is the cheaper call and the next change), and `leo-kernel` takes
+the CUDA target from `--arch` or the file name because `cuobjdump -res-usage` does not print it.
+
 The tools were written against one AMD card and one engine, and the README's "Port to another card"
 table lists what an NVIDIA port touches. This page is the plan for that port as four commits: it
 names the one new file, the functions each step changes, and the check that proves each step did not
@@ -51,10 +57,14 @@ The two-second sampler has two possible backings, and the plan picks one explici
 `nvidia-smi` per sample. A process spawn every two seconds beside a benchmark is the kind of
 background load this repo's own rules say moves results by several percent, and `nvidia-smi` takes
 tens of milliseconds. The second is NVML through `ctypes` (`nvmlDeviceGetMemoryInfo`), which is the
-cheap call the README's port table already names and needs no process. The plan uses NVML when
-`libnvidia-ml.so` loads and falls back to `nvidia-smi`, and the fallback says so on stderr when a
-series starts. NVIDIA has no equivalent of the kernel's per-process VRAM list; `holders()` is
-therefore called once at preflight, not per sample, on both paths.
+cheap call the README's port table already names and needs no process.
+
+The code as committed takes the first: `used_mb()` runs `nvidia-smi` on every pass. That is wrong
+for a two-second sampler beside a measurement, and the fix is the NVML call with `nvidia-smi` as the
+fallback when `libnvidia-ml.so` does not load. It is not made yet because nothing on this machine can
+test either path; the fixture covers the `nvidia-smi` one. NVIDIA has no equivalent of the kernel's
+per-process VRAM list that is cheap enough to sample, so `holders()` is called once at preflight
+whatever backs the counter.
 
 ## Step 1: move AMD behind the provider
 
@@ -161,9 +171,10 @@ mistaken for a reader alone.
 
 The CUDA occupancy number is a model, not a measurement, and it is only reported for targets the
 table knows (`sm_70` and later). Its inputs are registers per thread, the block size, and static
-plus dynamic shared memory. The block size is not in the `cuobjdump` text, so the reader takes it
-from `--block N` and reports no occupancy without it; the engine runs 128, 256 and 512-thread
-blocks, not only 256 (`src/cuda/mod.rs`, `gemv_block_from`). The model applies the same ceilings the
+shared memory. The block size is not in the `cuobjdump` text, so the reader takes it from `--block N`
+and reports no occupancy without it; the engine runs 128, 256 and 512-thread blocks, not only 256
+(`src/cuda/mod.rs`, `gemv_block_from`). The target is missing from that text too, so it comes from
+`--arch`, or from an `sm_<n>` in the file name; with neither, the rows carry no occupancy. The model applies the same ceilings the
 AMD row does for its own ISA: registers are allocated per warp in 256-register units after rounding
 to the architecture's granule, threads per SM cap the warps (64 on `sm_70` and later), shared memory
 per block is 48 KiB without the opt-in and the target's `max_smem` with it (96 KB on Ampere, 64 KB

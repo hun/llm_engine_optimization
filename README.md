@@ -244,18 +244,22 @@ is no claim of parity with it, or of the breadth of what it checks.
 
 ## Port to another card
 
-Everything above is shaped by this machine: one AMD card on Linux, 94 GB of no-swap RAM, a desktop
+Everything above was shaped by this machine: one AMD card on Linux, 94 GB of no-swap RAM, a desktop
 on the same VRAM, and an engine that JIT-compiles HIP kernels so the kernel cache is plain ELF files.
 An NVIDIA version needs the changes below; nothing needs to change in the measurement rules.
+`docs/PORTING.md` is the plan for them, and the four commits it describes have been made: the card's
+counters live in `bin/leo-gpu`, `leo-rocprof` reads nsys tables, and `leo-kernel` reads a cubin
+through `cuobjdump -res-usage`. The NVIDIA code paths are covered by fixtures in `tests/` and have
+not been run on a card.
 
 | area | what is AMD now | what a port needs |
 |---|---|---|
-| VRAM sampling (`leo-preflight`, `leo-ab/margin_limit`) | `/sys/class/drm/card*/device/mem_info_vram_{total,used}` on amdgpu | `nvmlDeviceGetMemoryInfo`; the sysfs counters do not exist for the NVIDIA driver |
-| which process holds the card | kfd's per-process list under `/sys/class/kfd/kfd/proc/` | `nvmlDeviceGetComputeRunningProcesses` (the CLI form is `nvidia-smi --query-compute-apps=pid,used_memory`); the engine names stay the same |
+| VRAM sampling (`leo-preflight`, `leo-ab/margin_limit`) | `/sys/class/drm/card*/device/mem_info_vram_{total,used}` on amdgpu, through `bin/leo-gpu` | `nvidia-smi --query-gpu=memory.total,used,free`; NVML is the cheaper equivalent and not yet wired |
+| which process holds the card | kfd's per-process list under `/sys/class/kfd/kfd/proc/` | `nvidia-smi --query-compute-apps=pid,process_name,used_memory`; the engine names stay the same |
 | cache and kernel objects (`leo-kernel`, `leo-ab` `promote`) | `.amdgcn` files in the engine JIT cache, AMDHSA msgpack metadata in the ELF note, gfx target in the file | `.cubin` or the cache format the engine writes, CUDA's `.nv.info` and the ELF note, a compiler target such as `sm_120`; the wave-slot rules become registers and shared memory per block |
 | occupancy rules (`leo-kernel`) | 1536 VGPRs per SIMD in 24-VGPR blocks, 16 wave slots, 64 KiB LDS per group | 65536 registers per SM, so `min(16, 1536 // ceil(vgprs/24))` becomes `65536 // (vgprs * 64)` resident warps, and the 64 KiB LDS cap becomes 48 KiB per block without the dynamic-shared-memory opt-in |
 | engine record | `strata.bench.v1`: `ctx`, `chunk`, `kv`, `mtp`, `results[].pp`, prefill/decode means | the same fields from another engine's `--json-out`; `leo-ab.metrics` is the only place that reads them |
-| profiling (`leo-rocprof`) | `rocprofv3 --kernel-trace --stats`, `*kernel_stats.csv` | `nsys profile --stats` and `nsys stats --report cuda_gpu_kern_sum`; `leo-rocprof diff` reads the same per-kernel totals, so only the parse changes |
+| profiling (`leo-rocprof`) | `rocprofv3 --kernel-trace --stats`, `*kernel_stats.csv` | `nsys profile --stats` and `nsys stats --report cuda_gpu_kern_sum`; `show` and `diff` read either table, and `run --tool nsys` drives nsys |
 | whether the machine is quiet (`leo-preflight`) | loadavg, `/proc/meminfo`, `/tmp` as tmpfs, `scaling_governor` and boost under `/sys/devices/system/cpu` | the cpufreq files exist on x86 either way; a Windows machine needs a different preflight entirely |
 | the engine's own hook | `--prompt-file`, `STRATA_WORKER_PROF`, and `leo-ab`'s `promote` of newly compiled kernels | the harness runs any engine with a `bench --json-out` or a serve endpoint; the record shape is read only in `leo-ab.metrics` and `leo-cells.metric_values` |
 
