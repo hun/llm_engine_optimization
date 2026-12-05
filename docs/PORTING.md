@@ -1,7 +1,9 @@
 # Port the leo tools to another GPU vendor
 
 Status: the four commits below are made (`a8da68c`, `014cf6b`, `5e66728`, `32d503c`). The NVIDIA
-paths are exercised by fixtures in `tests/` only; nothing here has run on an NVIDIA card. Two places
+paths are exercised by fixtures in `tests/`, and `leo-kernel`'s CUDA reader has since been run on 110
+real NVRTC cubins the engine compiled here, against a genuine `cuobjdump` 12.9 (`~/.local/lib/cuda-tools`).
+Nothing has run on an NVIDIA card. Two places
 differ from the plan as written, both named under the step that made them: the NVIDIA sampler is
 `nvidia-smi` rather than NVML (NVML is the cheaper call and the next change), and `leo-kernel` takes
 the CUDA target from `--arch` or the file name because `cuobjdump -res-usage` does not print it.
@@ -142,7 +144,10 @@ carries the same facts in its own ELF sections (`.nv.info`, `REGCOUNT`, `LOCAL`,
 here to develop or test a parser on. The plan therefore runs `cuobjdump -res-usage` and parses its
 text. That is a choice with two costs, both stated in `--help`: `leo-kernel` needs the CUDA toolkit
 installed (the engine needs only `libnvrtc`, so a machine can run the engine and fail `leo-kernel`),
-and the text does not print the block size, which the occupancy model needs (below).
+and the text does not print the block size, which the occupancy model needs (below). An in-process
+reader of `.nv.info` was written and dropped: CUDA publishes no attribute numbering for it, and two
+real cubins from this machine encode `EIATTR_NAME` and `EIATTR_REGCOUNT` with different codes (an
+8-byte name where the other has a register count), so a reader that guessed would be wrong silently.
 
 The reader is chosen by trying each one on the file, not by the suffix: the AMD reader reports no
 metadata for a cubin, and the CUDA reader is only asked when `cuobjdump` is present. That keeps the

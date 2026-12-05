@@ -73,12 +73,12 @@ check "serve: no svc record left" '! svc status 2>/dev/null | grep -q "^leo-stub
 
 # The preflight asks bin/leo-gpu for the card; a fake nvidia-smi stands in for an NVIDIA box.
 out=$(LEO_GPU=nvidia LEO_NVIDIA_SMI="$REPO/tests/fake-nvidia-smi" FAKE_SMI_USED=2000 \
-  "$REPO/bin/leo-preflight" --json --max-tmpfs-mb 100000 2>&1)
+  "$REPO/bin/leo-preflight" --json --max-tmpfs-mb 100000 --max-load 999 2>&1)
 check "preflight nvidia: reads the card" 'echo "$out" | grep -q "\"vram_free_mb\":14304"'
 check "preflight nvidia: names the holder" 'echo "$out" | grep -q "4242:2000MB:python"'
 check "preflight nvidia: holder makes it busy" 'echo "$out" | grep -q "card held by 4242"'
 out=$(LEO_GPU=nvidia LEO_NVIDIA_SMI="$REPO/tests/fake-nvidia-smi" FAKE_SMI_USED=600 \
-  "$REPO/bin/leo-preflight" --json --max-tmpfs-mb 100000 2>&1)
+  "$REPO/bin/leo-preflight" --json --max-tmpfs-mb 100000 --max-load 999 2>&1)
 check "preflight nvidia: quiet card passes" 'echo "$out" | grep -q "\"ok\":true"'
 
 out=$("$AB" run "$D/fallback.toml" 2>&1); rc=$?
@@ -111,7 +111,16 @@ out=$(PATH="$D/cuobin:$PATH" "$REPO/bin/leo-kernel" --block 256 --arch sm_120 "$
 check "kernel cuda: reads the reg and shared fields" 'echo "$out" | grep -q "128.*64.0"'
 check "kernel cuda: blocks per SM for 80 regs" 'echo "$out" | grep -q "80.*48.0 *2 "'
 check "kernel cuda: blocks per SM for 128 regs" 'echo "$out" | grep -q "128.*64.0 *1 "'
-
+# The same parse over real cuobjdump output (an NVRTC sm_86 cubin, 2026-12-05), long form with CONSTANT[].
+cat > "$D/cuobin/cuobjdump" <<'EOF2'
+#!/usr/bin/env bash
+cat "$REPO/tests/fixtures/cuobjdump-real-sm86.txt"
+EOF2
+chmod +x "$D/cuobin/cuobjdump"
+sed -i "s#\$REPO#$REPO#" "$D/cuobin/cuobjdump"
+out=$(PATH="$D/cuobin:$PATH" "$REPO/bin/leo-kernel" --block 256 --arch sm_86 --json "$REPO/tests/fixtures/cuobjdump-real-sm86.txt" 2>&1)
+check "kernel cuda: real output, kernel named" 'echo "$out" | grep -q "\"name\": \"qsa_pool\""'
+check "kernel cuda: real output, regs read" 'echo "$out" | grep -q "\"name\": \"qsa_pool\", .*\"vgpr\": 38"'
 out=$("$REPO/bin/leo-rocprof" show "$REPO/tests/fixtures/nsys_kern_sum.csv" 2>&1)
 check "rocprof: reads an nsys kernel table" 'echo "$out" | grep -q "1680.0.*gemm_q4_k"'
 out=$("$REPO/bin/leo-rocprof" diff "$REPO/tests/fixtures/rocprof_kern_stats.csv" "$REPO/tests/fixtures/nsys_kern_sum.csv" 2>&1)

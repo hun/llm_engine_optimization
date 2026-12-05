@@ -10,6 +10,8 @@ On AMD the numbers come from the code object's AMDHSA metadata note, which every
 writes; nothing is disassembled, so a directory of a few hundred kernels takes a second. On NVIDIA
 they come from `cuobjdump -res-usage`, so that path needs the CUDA toolkit on the path and shells out
 a process per file; the reader is chosen by trying the note first and the tool second, not by suffix.
+The cubin's own `.nv.info` sections would need no tool, but their attribute numbering is not in CUDA's
+headers and two real objects disagreed on it, so this reads only what the tool prints.
 
 Why the thresholds: on gfx11xx/gfx1201 (RDNA 3/4) static allocation is 1536 VGPRs per SIMD in
 blocks of 24 with at most 16 wave slots, and a work-group may take at most 64 KiB of LDS of the
@@ -192,7 +194,9 @@ def cuda_resources(name, reg, smem_b, local_b, stack_b, arch, block):
     it, so a caller that does not pass one gets no occupancy rather than a guess at 256."""
     row = {"name": name, "gfx": arch, "vgpr": reg, "sgpr": 0, "vgpr_spill": 0,
            "lds_kib": round(smem_b / 1024, 1), "private_bytes": local_b + stack_b, "wave": 32,
-           "spills": local_b > 0 or stack_b > 0, "over_lds_cap": False}
+           # A frame the compiler reserved (STACK) is not a spill: the AMD rows count only VGPR or
+           # private bytes, and on a real cubin every one of 468 kernels carries a 0-byte frame.
+           "spills": local_b > 0, "over_lds_cap": False}
     limits = SM_LIMITS.get(arch)
     if limits and block and reg:
         regs_per_sm, smem_kib, max_blocks = limits
