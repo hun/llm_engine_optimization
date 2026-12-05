@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""The card's counters and the kind of kernel a backend writes, in one place.
+
+    leo-gpu                      # the card as JSON: kind, name, total/used/free MB
+    leo-gpu --shell              # the same as shell assignments: vram_total=, vram_used=, holder=, holder_readable=
+    leo-gpu --holders            # the processes holding over 1 GiB, one "pid:MB:cmd" per line
+
+Every tool that needs a card fact loads this file and calls it; no other file may read
+`/sys/class/drm`, run `nvidia-smi`, or name a kernel suffix. The rule is what makes a port one file
+instead of six. `docs/PORTING.md` is the plan and the reason.
+
+The vendor comes from `LEO_GPU=amd|nvidia|auto` (default auto), in that order: AMD if the driver's
+sysfs counter exists, else NVIDIA if `nvidia-smi` answers, else no card. `LEO_VRAM_CARD` names a
+directory holding `mem_info_vram_total` and `mem_info_vram_used` instead of the card's node, and
+`LEO_NVIDIA_SMI` names the program to ask, which is how the tests run without a card.
+
+The AMD reader is the code the tools carried before: the driver's counter, which counts the desktop,
+and the kernel's per-process list under `/sys/class/kfd/kfd/proc/`. The NVIDIA reader asks
+`nvidia-smi` once per call. There is no cheap counter to keep a two-second sampler off a process
+spawn, so `used_mb()` on NVIDIA is a `nvidia-smi` call, not a cached value: the caller samples it
+every `sample_s` and the stub tests depend on a fresh read.
+"""
+import argparse, json, os, subprocess, sys
+from pathlib import Path
+
+VRAM_CARD = os.environ.get("LEO_VRAM_CARD")
+SMI = os.environ.get("LEO_NVIDIA_SMI", "nvidia-smi")
+FORCE = os.environ.get("LEO_GPU", "auto").lower()
+#: What a compiled kernel looks like under the engine cache, one file per compiled variant.
+KERNEL_SUFFIXES = (".amdgcn", ".cubin")
+#: A process with less than this on the card is not named as a holder: page tables and a bare context sit below it.
+HOLDER_FLOOR_MB = 1024
+
+
+def _run(argv):
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+def _amd_card():
+    if VRAM_CARD:
+        d = Path(VRAM_CARD)
+        if (d / "mem_info_vram_total").exists():
+            return {"kind": "amd", "name": "amdgpu", "total_mb": int((d / "mem_info_vram_total").read_text()) >> 20,
+                    "used_mb": int((d / "mem_info_vram_used").read_text()) >> 20}
+        return None
+    for d in sorted(Path("/sys/class/drm").glob("card*/device")):
+        if (d / "mem_info_vram_total").exists():
+            return {"kind": "amd", "name": _amd_name(d), "total_mb": int((d / "mem_info_vram_total").read_text()) >> 20,
+                    "used_mb": int((d / "mem_info_vram_used").read_text()) >> 20}
+    return None
+
+
+def _amd_name(d):
+    """The board's name from the PCI vendor/device pair under the DRM node, since Linux writes no product name."""
+    try:
+        vid = int((d / "vendor").read_text().strip(), 16)
+        did = int((d / "device").read_text().strip(), 16)
+        return f"amdgpu {vid:04x}:{did:04x}"
+    except (OSError, ValueError):
+        return "amdgpu"
+
+
+def _nvidia_card(device=0):
+    out = _run([SMI, "--id", str(device), "--query-gpu=index,name,memory.total,memory.used,memory.free",
+                "--format=csv,noheader,nounits"])
+    if not out or not out.strip():
+        return None
+    idx, name, total, used, free = [x.strip() for x in out.strip().splitlines()[0].split(",")]
+    return {"kind": "nvidia", "name": name, "total_mb": int(total), "used_mb": int(used), "free_mb": int(free)}
+
+
+def card(device=0):
+    """The card as a dict with kind, name and total/used/free MB, or None when there is no counter."""
+    if FORCE in ("amd", "auto"):
+        c = _amd_card()
+        if c:
+            return {**c, "free_mb": c["total_mb"] - c["used_mb"]}
+    if FORCE in ("nvidia", "auto"):
+        return _nvidia_card(device)
+    return None
+
+
+def used_mb(device=0):
+    """The card's used VRAM, read now; None when there is no counter. Never cache this across calls."""
+    c = card(device)
+    return None if c is None else c["used_mb"]
+
+
+def _amd_holders():
+    """(readable, holders): the kernel's per-process list, and whether this view could read it."""
+    kfd = Path("/sys/class/kfd/kfd")
+    gpu_id = None
+    for n in sorted(kfd.glob("topology/nodes/*/gpu_id")):
+        try:
+            g = n.read_text().strip()
+        except OSError:
+            continue
+        if g and g != "0":
+            gpu_id = g
+            break
+    # The list is readable only when it names a process; an empty directory is a view that cannot see them.
+    if not gpu_id or not any(kfd.glob("proc/*")):
+        return False, []
+    out = []
+    for d in sorted(kfd.glob("proc/*")):
+        try:
+            b = int((d / f"vram_{gpu_id}").read_text())
+        except (OSError, ValueError):
+            continue
+        if b <= HOLDER_FLOOR_MB << 20:
+            continue
+        try:
+            cmd = (Path(f"/proc/{d.name}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace").strip()[:60])
+        except OSError:
+            cmd = ""
+        out.append(f"{d.name}:{b >> 20}MB:{cmd or '(exiting)'}")
+    return True, out
+
+
+def _nvidia_holders(device=0):
+    out = _run([SMI, "--id", str(device), "--query-compute-apps=pid,process_name,used_memory",
+                "--format=csv,noheader,nounits"])
+    if out is None:
+        return False, []
+    found = []
+    for line in out.strip().splitlines():
+        parts = [x.strip() for x in line.split(",")]
+        if len(parts) < 3:
+            continue
+        pid, name, mb = parts[0], parts[1], parts[2]
+        try:
+            if int(mb) < HOLDER_FLOOR_MB:
+                continue
+        except ValueError:
+            continue
+        found.append(f"{pid}:{mb}MB:{name[:60]}")
+    return True, found
+
+
+def holders(device=0):
+    """(readable, ["pid:MB:cmd", ...]): processes with over 1 GiB on the card, and whether the list could be read."""
+    c = card(device)
+    if c is None:
+        return False, []
+    return _nvidia_holders(device) if c["kind"] == "nvidia" else _amd_holders()
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 epilog=__doc__)
+    ap.add_argument("--device", type=int, default=0, help="the card's index on NVIDIA (AMD has one)")
+    ap.add_argument("--shell", action="store_true", help="print shell assignments for leo-preflight to eval")
+    ap.add_argument("--holders", action="store_true", help="print the processes holding over 1 GiB")
+    a = ap.parse_args()
+    if a.holders:
+        for h in holders(a.device)[1]:
+            print(h)
+        return 0
+    c = card(a.device)
+    if a.shell:
+        def q(v):  # a holder carries /proc cmdline text, quotes included
+            return "'" + str(v).replace("'", "'\\''") + "'"
+        readable, hs = holders(a.device)
+        print(f"vram_total={c['total_mb'] if c else 0}")
+        print(f"vram_used={c['used_mb'] if c else 0}")
+        print(f"vram_kind={q(c['kind'] if c else 'none')}")
+        print(f"holder_readable={'true' if readable else 'false'}")
+        print(f"holder={q(' '.join(hs))}")
+        return 0
+    if c is None:
+        return 1
+    print(json.dumps(c))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

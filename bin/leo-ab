@@ -58,14 +58,13 @@ def _sibling(name):
 
 cells_index = _sibling("cells")
 kernels = _sibling("kernel")
+gpus = _sibling("gpu")
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 RUNS = Path(os.environ.get("LEO_RUNS", REPO / "runs"))
 # Another preflight command (the tests use a fake one so they do not depend on the machine).
 PREFLIGHT = os.environ.get("LEO_PREFLIGHT", str(HERE / "leo-preflight"))
-# A directory holding mem_info_vram_total and mem_info_vram_used instead of the card's sysfs node.
-VRAM_CARD = os.environ.get("LEO_VRAM_CARD")
 FIELDS = {"ctx": "--ctx", "chunk": "--chunk", "kv": "--kv", "mtp": "--mtp", "tg": "--tg",
           "reps": "--reps", "backend": "--backend", "model": "--model"}
 
@@ -207,23 +206,13 @@ def preflight(e, settle):
         time.sleep(5)
 
 
-def vram_card():
-    if VRAM_CARD:
-        return Path(VRAM_CARD)
-    for d in sorted(Path("/sys/class/drm").glob("card*/device")):
-        if (d / "mem_info_vram_total").exists():
-            return d
-    return None
-
-
 def margin_limit(e, arm):
     """The VRAM ceiling in MB (card total - vram_margin_mb), or None when no margin is set."""
     margin = arm.get("vram_margin_mb", e.get("vram_margin_mb"))
-    card = vram_card()
+    card = gpus.card()
     if margin is None or not card:
         return None
-    total = int((card / "mem_info_vram_total").read_text()) >> 20
-    return total - margin
+    return card["total_mb"] - margin
 
 
 class Watch(threading.Thread):
@@ -232,16 +221,20 @@ class Watch(threading.Thread):
 
     def __init__(self, floor_mb, stop, pid=None, limit_mb=None, interval=2.0):
         super().__init__(daemon=True)
-        self.card, self.floor, self.stop_cb, self.pid = vram_card(), floor_mb, stop, pid
+        self.device, self.floor, self.stop_cb, self.pid = 0, floor_mb, stop, pid
         self.limit, self.interval, self.total = limit_mb, interval, None
         self.peak_vram = 0; self.peak_rss = 0; self.tripped = None; self.done = threading.Event()
 
     def run(self):
-        if not self.card:
+        card = gpus.card(self.device)
+        if not card:
             return
-        self.total = total = int((self.card / "mem_info_vram_total").read_text()) >> 20
+        self.total = total = card["total_mb"]
         while True:
-            used = int((self.card / "mem_info_vram_used").read_text()) >> 20
+            # Read on every pass: a cached counter would miss a cell that frees or takes VRAM mid-run.
+            used = gpus.used_mb(self.device)
+            if used is None:
+                return
             self.peak_vram = max(self.peak_vram, used)
             if self.pid:
                 try:
