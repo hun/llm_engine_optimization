@@ -98,6 +98,20 @@ check "margin: small not over the margin" '! echo "$out" | grep -q "small: over 
 check "margin: VRAM headroom row present" 'echo "$out" | grep -q "^| VRAM headroom MB"'
 
 # Both profilers' per-kernel tables read through the same show/diff (the GPU side needs a card).
+# The CUDA reader: a fake cuobjdump answers, so the parse and the blocks-per-SM model are checked here.
+mkdir -p "$D/cuobin"
+cat > "$D/cuobin/cuobjdump" <<'EOF2'
+#!/usr/bin/env bash
+[ "${1:-}" = "-res-usage" ] || exit 1
+cat "$REPO/tests/fixtures/cuobjdump-res-usage.txt"
+EOF2
+chmod +x "$D/cuobin/cuobjdump"
+sed -i "s#\$REPO#$REPO#" "$D/cuobin/cuobjdump"
+out=$(PATH="$D/cuobin:$PATH" "$REPO/bin/leo-kernel" --block 256 --arch sm_120 "$REPO/tests/fixtures/cuobjdump-res-usage.txt" 2>&1)
+check "kernel cuda: reads the reg and shared fields" 'echo "$out" | grep -q "128.*64.0"'
+check "kernel cuda: blocks per SM for 80 regs" 'echo "$out" | grep -q "80.*48.0 *2 "'
+check "kernel cuda: blocks per SM for 128 regs" 'echo "$out" | grep -q "128.*64.0 *1 "'
+
 out=$("$REPO/bin/leo-rocprof" show "$REPO/tests/fixtures/nsys_kern_sum.csv" 2>&1)
 check "rocprof: reads an nsys kernel table" 'echo "$out" | grep -q "1680.0.*gemm_q4_k"'
 out=$("$REPO/bin/leo-rocprof" diff "$REPO/tests/fixtures/rocprof_kern_stats.csv" "$REPO/tests/fixtures/nsys_kern_sum.csv" 2>&1)

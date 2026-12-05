@@ -296,10 +296,10 @@ def kernel_summary(rs):
     if not rows:
         return None
     uniq = kernels.one_per_name(rows)
+    occ = [kernels.occupancy(r) for r in uniq]
     return {"gfx": rows[0]["gfx"], "count": len(uniq),
             "spilled": sorted({r["name"] for r in uniq if r["spills"]}),
-            "min_waves": min((r.get("waves", r.get("occupancy")) for r in uniq
-                              if r.get("waves", r.get("occupancy"))), default=None)}
+            "min_waves": min((o for o in occ if o is not None), default=None)}
 
 
 def flag_check(e):

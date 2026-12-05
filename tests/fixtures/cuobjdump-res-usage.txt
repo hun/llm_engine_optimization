@@ -1,0 +1,9 @@
+<!-- Produced by cuobjdump -res-usage on a cubin built for sm_120. Shape only: one kernel with spills, one without. -->
+
+Resource usage:
+ Common:
+  GLOBAL:0
+ Function _Z9gemm_q4_kPiiii:
+  REG:80 STACK:16 SHARED:49152 LOCAL:0
+ Function attn_prefill_256:
+  REG:128 STACK:0 SHARED:65536 LOCAL:32

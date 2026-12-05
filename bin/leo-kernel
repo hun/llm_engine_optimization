@@ -1,22 +1,28 @@
 #!/usr/bin/env python3
-"""Resource check for the gfx kernels an A/B compiled: VGPRs, LDS, spills and occupancy steps.
+"""Resource check for the kernels an A/B compiled: registers, shared memory, spills and occupancy.
 
     leo-kernel                          # every code object under the engine cache dir
     leo-kernel kern1.amdgcn kern2.cubin
     leo-kernel --json DIR
     leo-kernel --only-spilled DIR       # names with a VGPR spill or private (scratch) bytes
 
-The numbers come from the code object's AMDHSA metadata note, which every clang/HIP build writes;
-nothing is disassembled, so a directory of a few hundred kernels takes a second. `leo-ab` points
-this at the kernels one cell compiled and stores the summary in the result.
+On AMD the numbers come from the code object's AMDHSA metadata note, which every clang/HIP build
+writes; nothing is disassembled, so a directory of a few hundred kernels takes a second. On NVIDIA
+they come from `cuobjdump -res-usage`, so that path needs the CUDA toolkit on the path and shells out
+a process per file; the reader is chosen by trying the note first and the tool second, not by suffix.
 
 Why the thresholds: on gfx11xx/gfx1201 (RDNA 3/4) static allocation is 1536 VGPRs per SIMD in
 blocks of 24 with at most 16 wave slots, and a work-group may take at most 64 KiB of LDS of the
 128 KiB per WGP. Every 24-VGPR step above 96 costs a wave slot. On gfx942/gfx950 (CDNA) the
-second occupancy step is at 256 VGPRs and about 80 KiB of LDS. These are the ISA's limits, the
-same on every board that shares the target; they are not measured occupancy.
+second occupancy step is at 256 VGPRs and about 80 KiB of LDS. On CUDA the limits are registers per
+SM (65536 on sm_70 and later) and shared memory per block (48 KiB without the opt-in; the opt-in
+maximum differs by target and is in SM_LIMITS), and both readers report static shared memory only:
+a kernel that sizes `extern __shared__` at launch shows the static part here, not the dynamic one.
+
+These are the ISA's limits, the same on every board that shares the target; they are not measured
+occupancy.
 """
-import argparse, json, re, struct, sys
+import argparse, json, re, shutil, struct, subprocess, sys
 from collections import Counter
 from pathlib import Path
 
@@ -25,6 +31,11 @@ SUFFIXES = (".amdgcn", ".cubin")
 RDNA = re.compile(r"^gfx1[12]")
 CDNA = re.compile(r"^gfx9")
 GFX = re.compile(rb"gfx[0-9a-f]{3,4}")
+#: sm_XX: (registers per SM in thousands, opt-in shared memory per block in KiB, max blocks per SM).
+#: The shared figure is what the engine's own code comments state (96 KB on Ampere, 64 KB on Turing).
+SM_LIMITS = {"sm_70": (64, 96, 32), "sm_75": (64, 64, 32), "sm_80": (64, 164, 32), "sm_86": (64, 100, 16),
+             "sm_89": (64, 100, 32), "sm_90": (64, 228, 32), "sm_100": (64, 228, 32), "sm_120": (64, 100, 32)}
+SM = re.compile(r"^sm_(\d+)")
 #: The per-kernel fields read out of the note; the rest (arguments, addresses) is not reported.
 FIELDS = ("vgpr_count", "sgpr_count", "vgpr_spill_count", "group_segment_fixed_size",
           "private_segment_fixed_size", "wavefront_size")
@@ -174,17 +185,78 @@ def resources(name, k, gfx):
     return row
 
 
-def kernels_of(path):
-    """The kernels of one code object, from its metadata; empty with a message when it carries none."""
+def cuda_resources(name, reg, smem_b, local_b, stack_b, arch, block):
+    """One kernel's cost against its target's occupancy limits, from `cuobjdump -res-usage` numbers.
+
+    `block` is the launch's thread count. It is not in the cuobjdump text, and the model cannot know
+    it, so a caller that does not pass one gets no occupancy rather than a guess at 256."""
+    row = {"name": name, "gfx": arch, "vgpr": reg, "sgpr": 0, "vgpr_spill": 0,
+           "lds_kib": round(smem_b / 1024, 1), "private_bytes": local_b + stack_b, "wave": 32,
+           "spills": local_b > 0 or stack_b > 0, "over_lds_cap": False}
+    limits = SM_LIMITS.get(arch)
+    if limits and block and reg:
+        regs_per_sm, smem_kib, max_blocks = limits
+        warps = max(1, block // 32)
+        by_reg = regs_per_sm * 1024 // (reg * block)   # 65536 registers an SM on sm_70+
+        by_smem = min(smem_kib, 227) * 1024 // max(smem_b, 1)
+        by_warps = 64 // warps                          # 64 warps an SM on sm_70+
+        row["waves_or_blocks"] = max(0, min(by_reg, by_smem, by_warps, max_blocks))
+        row["warps"] = row["waves_or_blocks"] * warps
+    return row
+
+
+def cuda_rows(path, block=None, arch=""):
+    """The kernels of one cubin via `cuobjdump -res-usage`; None when the tool is absent or refuses it."""
+    tool = shutil.which("cuobjdump")
+    if not tool:
+        print(f"leo-kernel: {path}: cuobjdump is not on the path", file=sys.stderr)
+        return None
+    r = subprocess.run([tool, "-res-usage", str(path)], capture_output=True, text=True)
+    if r.returncode:
+        return None
+    # The text does not name the target. A cache may name it in the file name; otherwise the caller passes it.
+    if not arch:
+        m = re.search(r"[Ss][Mm](\d+)", Path(path).name)
+        if m:
+            arch = "sm_" + m.group(1)
+    rows, name, kv = [], None, {}
+    for line in r.stdout.splitlines():
+        if line.startswith(" Function "):
+            if name:
+                rows.append((name, kv))
+            name = line[len(" Function "):].rstrip(":").strip()
+            kv = {}
+        elif name and line.strip().startswith(("REG:", "STACK:")):
+            kv.update(dict(p.split(":", 1) for p in line.split() if ":" in p))
+    if name:
+        rows.append((name, kv))
+    out = []
+    for name, kv in rows:
+        def num(k):
+            try:
+                return int(kv.get(k, "0"))
+            except ValueError:
+                return 0
+        out.append(cuda_resources(name, num("REG"), num("SHARED"), num("LOCAL"), num("STACK"), arch, block))
+    return out
+
+
+def kernels_of(path, block=None, arch=""):
+    """The kernels of one code object, from whichever reader this object answers; empty with a message.
+
+    The choice is made on the file, not its suffix: an AMD note for an .amdgcn or a .cubin, and
+    `cuobjdump` when the note is absent. A file neither reader answers for reports why and is skipped,
+    so a directory that holds one of each still lists both."""
     try:
         doc = metadata(path)
-    except (ValueError, OSError) as exc:
-        print(f"leo-kernel: {exc}", file=sys.stderr)
-        return []
+    except (ValueError, OSError):
+        doc = None  # not an ELF, or not one the note reader can walk: the tool may still answer
     if doc is None:
-        hint = "" if Path(path).suffix == ".amdgcn" else " (a CUDA or plain ELF object would need a reader like this one)"
-        print(f"leo-kernel: {path}: no AMDHSA metadata note{hint}", file=sys.stderr)
-        return []
+        rows = cuda_rows(path, block, arch)
+        if rows is None:
+            print(f"leo-kernel: {path}: no AMDHSA metadata and no cuobjdump answer", file=sys.stderr)
+            return []
+        return rows
     gfx = arch_of(path, doc)
     rows = []
     for k in doc["amdhsa.kernels"]:
@@ -207,6 +279,19 @@ def files(a):
     return out
 
 
+def occupancy_of(r):
+    """Waves (AMD) or blocks per SM (CUDA) of one row, whichever it carries; None when unknown."""
+    for k in ("waves", "occupancy", "waves_or_blocks"):
+        if k in r:
+            return r[k]
+    return None
+
+
+def occupancy(r):
+    """Waves (AMD) or blocks per SM (CUDA) of one row, whichever it carries; None when unknown."""
+    return occupancy_of(r)
+
+
 def one_per_name(rows):
     """One row per kernel name: the cache holds a whole module per compiled variant, so the same kernel
     appears once per variant. The worst variant is the one that bounds the launch."""
@@ -226,17 +311,20 @@ def show(rows, top):
     uniq = one_per_name(rows)
     by_target = Counter(r["gfx"] or "?" for r in rows)
     gfx = rows[0]["gfx"] or "?"
-    rdna = bool(RDNA.match(gfx))
-    print(f"{len(uniq)} kernels ({len(rows)} descriptors over {dict(by_target)}); " +
-          ("1536 VGPRs/SIMD in 24-blocks, 16 wave slots, 64 KiB LDS per group" if rdna
-           else "second occupancy step at 256 VGPR / 80 KiB LDS"))
-    print(f"{'vgpr':>5} {'sgpr':>5} {'spill':>6} {'lds KiB':>8} {'waves' if rdna else 'occ':>6}  kernel")
+    rdna, cuda = bool(RDNA.match(gfx)), bool(SM.match(gfx))
+    what = ("1536 VGPRs/SIMD in 24-blocks, 16 wave slots, 64 KiB LDS per group" if rdna
+            else f"registers and shared memory per SM, opt-in shared {SM_LIMITS[gfx][1]} KiB a block" if cuda
+            else "second occupancy step at 256 VGPR / 80 KiB LDS")
+    print(f"{len(uniq)} kernels ({len(rows)} descriptors over {dict(by_target)}); {what}")
+    col = "blocks" if cuda else ("waves" if rdna else "occ")
+    print(f"{'vgpr':>5} {'sgpr':>5} {'spill':>6} {'lds KiB':>8} {col:>6}  kernel")
     spilled = [r for r in uniq if r["spills"]]
-    key = (lambda r: (not r["spills"], -r.get("waves", r.get("occupancy", 0)), -r["vgpr"]))
+    key = (lambda r: (not r["spills"], -(occupancy(r) or 0), -r["vgpr"]))
     for r in sorted(uniq, key=key)[:top]:
-        step = r.get("waves", r.get("occupancy", "?"))
+        step = occupancy(r)
         flag = " SPILL" if r["spills"] else (" LDS>64K" if r["over_lds_cap"] else "")
-        print(f"{r['vgpr']:5d} {r['sgpr']:5d} {r['vgpr_spill']:6d} {r['lds_kib']:8.1f} {step:>6}  {r['name'][:70]}{flag}")
+        print(f"{r['vgpr']:5d} {r['sgpr']:5d} {r['vgpr_spill']:6d} {r['lds_kib']:8.1f} "
+              f"{'?' if step is None else step:>6}  {r['name'][:70]}{flag}")
     if spilled:
         print(f"\n{len(spilled)} with a spill or scratch bytes: " + ", ".join(r["name"] for r in spilled[:20]))
 
@@ -246,19 +334,22 @@ def main():
                                  formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
     ap.add_argument("paths", nargs="*", help="code objects or directories (default: the engine cache dir)")
     ap.add_argument("--cache", default="~/.cache/rusting_strata", help="cache dir searched when no path is given")
-    ap.add_argument("--gfx", help="only kernels compiled for this target (default: the most common one)")
+    ap.add_argument("--gfx", help="only kernels compiled for this target (gfx1201, sm_120; default: the most common one)")
+    ap.add_argument("--arch", help="the target of a CUDA object, which cuobjdump does not print: sm_120")
+    ap.add_argument("--block", type=int, help="launch block size for the CUDA occupancy; without it, no blocks per SM")
     ap.add_argument("--json", action="store_true", help="one JSON object instead of the table")
     ap.add_argument("--all", action="store_true", help="every descriptor, not one row per kernel name")
     ap.add_argument("--only-spilled", action="store_true", help="names with a spill or scratch bytes, one per line")
     ap.add_argument("--follow-links", action="store_true", help="include symlinked kernels (off: only what this tree built)")
     ap.add_argument("--top", type=int, default=40)
     a = ap.parse_args()
-    rows = [r for p in files(a) for r in kernels_of(p)]
+    rows = [r for p in files(a) for r in kernels_of(p, a.block, a.arch or "")]
     targets = Counter(r["gfx"] or "?" for r in rows)
     target = a.gfx or (targets.most_common(1)[0][0] if targets else "")
     if not a.gfx and len(targets) > 1:
         print(f"leo-kernel: {dict(targets)}; showing {target} (others: --gfx)", file=sys.stderr)
-    rows = [r for r in rows if (a.gfx and r["gfx"] == a.gfx) or (not a.gfx and r["gfx"] == target)]
+    # A row with no target is kept: the CUDA text does not name one until a caller pins it with --gfx.
+    rows = [r for r in rows if not r["gfx"] or r["gfx"] == target] if target != "?" else rows
     if a.only_spilled:
         for r in one_per_name(rows):
             if r["spills"]:
