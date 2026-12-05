@@ -241,4 +241,4 @@ Then run one experiment with two rounds and compare its summary with the same ex
 machine. A delta between the machines is not a result; what is being checked is that the table fills
 in, the noise floor appears, and the preflight gate holds. Only then run
 `bin/leo-kernel --json <engine cache>`, because a fresh machine has no cache until a cell has
-compiled one. Serve mode also needs `svc` (see the README), and step 4 needs `cuobjdump` on the path.
+compiled one. Step 4 needs `cuobjdump` on the path; serve mode needs nothing beyond the server.

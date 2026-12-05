@@ -14,7 +14,8 @@
 #               4-30 %. Default ceiling 3.0.
 #   ports       a listener on an engine port means another server holds (or is loading onto) the
 #               card. Default 8081 8082 8083 8090.
-#   engines     rustingstrata / strata processes found by exact name.
+#   engines     the engine binaries a run starts, by exact process name: rustingstrata by default
+#               (--engines "names", or LEO_ENGINES), empty for an engine with another name.
 #   holder      a process with more than 1 GiB resident on the card, read from the kernel's
 #               /sys/class/kfd/kfd/proc/<pid>/vram_<gpu_id> on AMD, or nvidia-smi's compute-apps list
 #               on NVIDIA. The aggregate counter above cannot tell the desktop from an orphan; this
@@ -31,6 +32,7 @@ VRAM_FREE_MB=${LEO_VRAM_FREE_MB:-3072}
 MAX_LOAD=${LEO_MAX_LOAD:-3.0}
 MAX_TMPFS_MB=${LEO_MAX_TMPFS_MB:-4096}
 PORTS="8081 8082 8083 8090"
+ENGINES=${LEO_ENGINES-rustingstrata,strata}
 MODE=text
 DEVICE=0
 while [ $# -gt 0 ]; do
@@ -39,11 +41,12 @@ while [ $# -gt 0 ]; do
     --max-load) MAX_LOAD=$2; shift 2 ;;
     --max-tmpfs-mb) MAX_TMPFS_MB=$2; shift 2 ;;
     --ports) PORTS=$2; shift 2 ;;
+    --engines) ENGINES=$2; export LEO_ENGINES=$2; shift 2 ;;
     --device) DEVICE=$2; shift 2 ;;
     --gpu) LEO_GPU=$2; export LEO_GPU; shift 2 ;;
     --json) MODE=json; shift ;;
     --quiet|-q) MODE=quiet; shift ;;
-    -h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "leo-preflight: unknown argument $1" >&2; exit 2 ;;
   esac
 done
@@ -68,7 +71,11 @@ for p in $PORTS; do
   ss -Hltn "sport = :$p" 2>/dev/null | grep -q . && busy_ports="$busy_ports $p"
 done
 busy_ports=${busy_ports# }
-engines=$( { pgrep -x rustingstrata || true; pgrep -x strata || true; } | tr '\n' ' ')
+engines=""
+for e in $ENGINES; do
+  pids=$(pgrep -x "$e" 2>/dev/null || true)
+  [ -n "$pids" ] && engines="$engines $(echo $pids)"
+done
 engines=${engines% }
 
 # Every CPU's governor and boost state, as the least and the set, so a series can be checked for drift.

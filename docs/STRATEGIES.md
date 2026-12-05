@@ -1,15 +1,17 @@
 # Speeding up a MoE engine on this machine: what to try, what it costs, how to measure it
 
 This is what 23 Claude sessions between 2026-11-23 and 2026-12-02 learned while tuning RustingStrata on
-the machine these notes were written on: Inkling 2 Mini (UD-Q4_K_XL) and Qwen3.8-Flash-Next (UD-IQ4_XS, 112 GB of which 60 GB are
+one home desktop: Inkling 2 Mini (UD-Q4_K_XL) and Qwen3.8-Flash-Next (UD-IQ4_XS, 112 GB of which 60 GB are
 experts), with Strata as the reference engine. The machine is one RX 9070 XT (16 GB, gfx1201) that also
-drives the desktop, 94 GB of dual-channel DDR4 without swap, and PCIe 3.0. A model larger than the card
+drives the desktop, 94 GB of dual-channel DDR4 without swap, and PCIe 3.0. The notes are kept as a
+record of one machine; the numbers are not a claim about any other. A model larger than the card
 runs as a mixture-of-experts split: the most used experts sit in VRAM ("the pool"), the rest are copied
 up per use or run on the CPU. Almost every payoff below is about where an expert is when a token needs it.
 The tables were extended on 2026-12-04 with the Qwen4-35B-A3B runs in `runs/qwen4-hip-*` and a survey of
 the engine's branches since 2026-11-26; those rows say which of the two they came from.
 
-The source material is in `mined/` (one report per group of sessions, with session ids and times).
+The source material was session reports kept outside this repository; the numbers below are from tool
+output, and the rows they came from say which run.
 A number marked **[T]** was seen in tool output; **[C]** is a claim or estimate nobody measured. Each
 number is against the baseline named in its row, and payoffs do not add up: `STRATA_KV_GROW_MOE` gave
 +152 % prefill at 4K on a branch without the memory-accounting fix and +4-6 % decode once it was
@@ -27,7 +29,7 @@ of 8K/32K/64K/120K prompts 5-13 min, a 120K prefill alone 6-7 min. A served Inkl
 
 Three habits cut the most of that cost:
 
-1. **Measure before building.** The user's standing instruction is "do the measurement now first".
+1. **Measure before building.** The standing rule these sessions ran under was "do the measurement now first".
    A control run settles questions that reasoning does not: the serve-vs-bench decode gap (30 against
    21 tok/s) took eight A/B runs on hypotheses before one bench with the server's own prompt showed it
    was the prompt (hit rate 20.8 % on filler prose against 69 % on repeated text), not a serve bug.

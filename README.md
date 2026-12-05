@@ -7,7 +7,12 @@ RustingStrata, running Qwen3.8-Flash-Next and Inkling 2 Mini with the experts mi
 is an experiment file: two arms that differ in one setting, interleaved runs with a measured noise
 floor, the same routing profile for every arm, and a record of which binary produced which number.
 The loop is the one [ROCm Hyperloom](#related-work) runs, adapted for one card in a desktop that
-also uses it.
+also uses it. The tools are based on RustingStrata: bench mode reads its `strata.bench.v1` record and
+the kernel tools read the kernels hiprtc leaves in its cache. The measurement rules and the A/B itself
+are engine-agnostic, and serve mode runs any engine with an OpenAI-compatible endpoint. Two more
+engines are checked out alongside it and are the obvious next test of that claim: Strata through its
+serve endpoint, which needs only an arm with `cmd`; and llama.cpp, whose `llama-bench -o json` is a
+different record that `leo-ab.metrics` does not read yet.
 
 ```sh
 bin/leo-preflight
@@ -18,28 +23,28 @@ bin/leo-ab run examples/env-knob.toml               # run it
 
 `docs/STRATEGIES.md` lists what was tried, what each change returned and what it cost, and the
 rules a measurement has to follow here. `docs/PLACEMENT.md` explains where weights, experts and KV
-should live on this machine and how to move what does not fit, with the RustingStrata measurements behind each rule. `mined/` holds the five session-log reports it was written from.
+should live on this machine and how to move what does not fit, with the RustingStrata measurements behind each rule.
 
 These are the tools the notes were made with, not a product: the measurement rules come first and the
 code is small enough to read before you run it. They were checked on one machine (RX 9070 XT, gfx1201,
 ROCm on Linux) and make assumptions about it that are named in [Port to another card](#port-to-another-card).
-They need Python 3.11 or newer and bash; bench mode needs nothing else, and serve mode starts each
-server through `svc`, a process supervisor that is not in this repository. `svc` must accept
-`start NAME -l LOG -- CMD` (returning once the command runs), `stop`, `status` and `forget`; without
-it, use bench mode or start the servers yourself and run `leo-harness`.
+They need Python 3.11 or newer and bash. Bench mode needs nothing else. Serve mode starts each arm's
+server as a child of `leo-ab`, waits for `/v1/models`, times the requests with `leo-harness` and stops
+it on the way out; the server must be the one in the arm's `bin`/`cmd`, not one already running.
 
-## Work on a kernel from Claude Code
+## Give an agent the measuring rules
 
-Start Claude Code in this directory and the project's `CLAUDE.md` gives it the measuring rules for every
-turn: check the machine first, do not displace a server, keep results under `runs/`, and treat only an
-`leo-ab` delta outside the noise floor as a result. `docs/KERNEL-WORKFLOW.md` is the full procedure for
-reviewing or optimizing one kernel; it assumes RustingStrata's `src/cuda/kernels.cu`, which hiprtc
-compiles at run time into `~/.cache/rusting_strata/<hash>.amdgcn`.
+`skills/leo/` is an agent skill, not a README: the order to run the tools in, the rules that make a run
+comparable, and the steps to write an experiment and record a verdict. A Claude Code user installs it by
+linking it into their skills directory, and every later session picks it up by its description:
 
 ```sh
-cd llm_engine_optimization
-claude                       # loads ./CLAUDE.md, then ask for the kernel by name
+ln -s "$PWD/skills/leo" ~/.claude/skills/leo
 ```
+
+Any other agent framework can read `skills/leo/SKILL.md` directly; it is plain Markdown with a short
+front matter. `docs/KERNEL-WORKFLOW.md` is the longer procedure for reviewing one kernel; it assumes RustingStrata's
+`src/cuda/kernels.cu`, which hiprtc compiles at run time into `~/.cache/rusting_strata/<hash>.amdgcn`.
 
 The loop a session runs, with the command that proves each step:
 
@@ -151,7 +156,7 @@ which `leo-ab` copies into every result. `examples/two-commits.toml` shows the e
 
 ## Compare against Strata
 
-Serve mode starts each arm under `svc`, waits for `/v1/models`, and sends the same streamed, greedy,
+Serve mode starts each arm's server, waits for `/v1/models`, and sends the same streamed, greedy,
 thinking-off requests to every arm with `leo-harness`; the first prompt size is a warm-up and is left
 out of the summary. An arm with `cmd` runs that command instead of the base binary and gets none of
 the base `env` or `args`, so `STRATA_*` variables meant for RustingStrata do not reach Strata. See
@@ -218,6 +223,10 @@ The engine's own `bench --json-out` and `calibrate` are the measurement primitiv
 them. `strata-128k-test` in `~/.local/bin` is the long-context ladder for Strata alone. The model
 launchers (`rustingstrata-serve`, `strata-serve`) own their start and stop and hold the VRAM-budget
 arithmetic for daily use; they are not under version control.
+
+## Licence
+
+MIT. See `LICENSE`.
 
 ## Related work
 

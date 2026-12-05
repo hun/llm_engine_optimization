@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Profile one engine run with rocprofv3 or nsys and print where the kernel time went, or diff two such runs.
 
-    leo-rocprof run OUTDIR -- rustingstrata bench --model M --gpu --pp 4096 --tg 0 --reps 1
+    leo-rocprof run OUTDIR -- <engine> bench --model M --gpu --pp 4096 --tg 0 --reps 1
     leo-rocprof run OUTDIR --tool nsys -- <cmd>       # NVIDIA: nsys profile --stats, then the same table
     leo-rocprof show OUTDIR [--top 25]                # per-kernel table of one profile
     leo-rocprof diff BASE_OUTDIR NEW_OUTDIR [--top 25] # per-kernel ms before/after, largest change first

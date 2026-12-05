@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Keep one release binary per commit, so comparing two versions needs no rebuild and no checkout.
 #
-#   leo-bin build <RustingStrata checkout> origin/main     # clean build of a commit; prints the binary path
+#   leo-bin build <engine checkout> origin/main     # clean build of a commit; prints the binary path
 #   leo-bin snap  <a branch worktree>   # build a working tree as it is
 #   leo-bin ls                                              # what is cached
-#   B=$(leo-bin build <RustingStrata checkout> 5a065e5 | tail -1)
+#   B=$(leo-bin build <engine checkout> 5a065e5 | tail -1)
 #
 # `build` checks the commit out in one build worktree per repo ($LEO_BUILD/<repo>/wt, default
 # ~/.cache/leo-build) with its own target dir, so successive commits build incrementally and no
@@ -17,6 +17,7 @@
 # repo) with leo-bin.json, which leo-ab puts into every result as provenance. A key that already
 # exists is not built again. Nothing goes to /tmp: it is RAM on this machine.
 # Cargo arguments go after `--`, e.g. `-- --features foo`; they are part of the key.
+# The binary built is $LEO_BIN_NAME (default: rustingstrata).
 set -euo pipefail
 
 HERE=$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
@@ -24,7 +25,7 @@ BINS=${LEO_BINS:-$HERE/../bins}
 BUILD=${LEO_BUILD:-$HOME/.cache/leo-build}
 BIN_NAME=${LEO_BIN_NAME:-rustingstrata}
 
-usage() { sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 store() {  # store TREE SHA DIRTYHASH TARGETDIR BUILD_S CARGO_ARGS...
   local tree=$1 sha=$2 dh=$3 tdir=$4 secs=$5; shift 5

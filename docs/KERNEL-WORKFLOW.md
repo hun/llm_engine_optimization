@@ -1,6 +1,6 @@
-# Working on a kernel from Claude Code
+# Working on a kernel with an agent
 
-This page is the procedure for reviewing or optimizing one GPU kernel with Claude Code on the machine it was built for. It
+This page is the procedure for reviewing or optimizing one GPU kernel with an agent on a machine with one GPU. It
 covers the order of the steps, the commands each step runs, and the check that decides whether a kernel
 change is real. `README.md` describes the tools themselves; this page says how a session uses them
 together.
@@ -10,36 +10,17 @@ gfx1201, and every compiled code object is cached as `~/.cache/rusting_strata/<h
 reads the resource fields out of that file, so no compiler invocation is needed to inspect a kernel, and
 `leo-rocprof` reads the traces the tests leave behind.
 
-## Set up the project instructions
+## Give the agent the measuring rules
 
-Claude Code loads `CLAUDE.md` from the project directory it is started in. Put the measuring rules there
-once; every session started in this directory then has them:
+The tools carry their rules in `skills/leo/SKILL.md`, which an agent loads by its description. Link it
+into a Claude Code skills directory once and every session in this project has it:
 
 ```sh
-cd <this repository>
-cat > CLAUDE.md <<'EOF'
-# llm_engine_optimization
-
-readme: README.md. Kernel work: docs/KERNEL-WORKFLOW.md.
-
-Before any GPU run: `bin/leo-preflight`. A BUSY line means the measurement is not comparable; say so
-and stop, do not override the thresholds to get a run going.
-
-Never start a server or a benchmark while a server holds the card. State what holds it (`ss -ltnp`,
-`svc status`, `rocm-smi --showmeminfo vram`) instead of stopping it, unless told to stop that one.
-
-Results go under runs/; scratch goes under /tmp/claude/<topic>/. Do not write run data to /tmp.
-
-An improvement is what `bin/leo-ab` reports outside the noise floor of the same run. A prediction, a
-kernel resource count and a backend's own speedup claim are not measurements; say which one a number is.
-
-Ask before changing a default (values in docs/STRATEGIES.md marked kept) and before touching another
-tree. Commit only when asked; follow the subject style of `git log`.
-EOF
+ln -s "$PWD/skills/leo" ~/.claude/skills/leo
 ```
 
-Keep that file short. It is loaded into every turn, so a rule that is not about measurement belongs in
-the page it cites, not in `CLAUDE.md`.
+Keep the skill short and about measurement. A rule that is about one kernel belongs in this page, which
+the skill names; a rule about one engine belongs in that engine's own docs.
 
 ## Run the sequence
 

@@ -1,7 +1,7 @@
 # Where weights, experts and KV live, and how they move
 
-This page is for deciding where each part of a model sits on the machine these notes were written on and how the parts that do not fit get to
-where they are used. It covers KV in VRAM and in host RAM, sliding-window KV, expert pools, the CPU/GPU split of
+This page is for deciding where each part of a model sits on the machine these notes were written on, and how the
+parts that do not fit get to where they are used. It covers KV in VRAM and in host RAM, sliding-window KV, expert pools, the CPU/GPU split of
 missed experts, streaming experts over PCIe, and switching between prefill and decode. `STRATEGIES.md` is the log of
 what was tried and kept; this page explains the techniques and when each one applies, and cites the measurements.
 
@@ -10,7 +10,7 @@ reference engine. A tag after a number says where it was measured: **[9070]** th
 Ryzen 7600X box (60-65 GB/s DRAM), **[4070S]** an RTX 4070 SUPER. Where a technique lives on a branch, the branch
 is named; `pr166` and `kv-stage` are the Qwen3.8-Flash-Next campaign (`kv-stage` = `pr166` + 4 commits, and
 `kv-stage~1` still holds the campaign notes that its last commit deleted). The extraction reports behind this page
-are `mined/placement-docs.md` (docs, source, Strata) and `mined/placement-branches.md` (branches, notes, commits).
+come from a survey of the engine's docs, source and branches, kept outside this repository.
 
 ## The machine's numbers
 

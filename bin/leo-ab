@@ -392,24 +392,24 @@ def run_bench(e, arm, cell, xdg):
             "peak_vram_used_mb": w.peak_vram, "peak_rss_mb": w.peak_rss, **vram_keys(w, limit)}
 
 
-def svc(*a):
-    return subprocess.run(["svc", *a], capture_output=True, text=True)
-
-
 def run_serve(e, arm, cell, xdg, name):
-    # svc runs detached, so a relative cache dir would resolve against its own cwd, not this one.
+    """Start one server, time the requests against it, and stop it, all in this process group.
+
+    The server is a child of this run in its own session, and its process group is signalled on the
+    way out. Nothing outside leo-ab supervises it: if leo-ab itself is killed with SIGKILL the server
+    stays up, so leo-preflight finds it before the next cell."""
     argv, env = command(e, arm, Path(str(xdg)).resolve())
     (cell / "cmd.sh").write_text(shell(argv, env) + "\n")
-    svc_name = f"leo-{name}-{arm['label']}"
-    svc("forget", svc_name)
-    # svc runs detached, so every relative path would land in its own cwd: make them absolute.
-    env = {k: (str(Path(v).resolve()) if k == "XDG_CACHE_HOME" else v) for k, v in env.items()}
-    full = ["env", *(f"{k}={v}" for k, v in env.items()), *argv]
-    s = svc("start", svc_name, "-l", str(cell / "engine.log"), "--", *full)
-    if s.returncode:
-        return {"error": f"svc start failed: {s.stderr.strip()}"}
     limit = margin_limit(e, arm)
-    w = Watch(e["vram_watch_mb"], lambda: svc("stop", svc_name), None, limit, e["sample_s"]); w.start()
+    p = subprocess.Popen(["env", *(f"{k}={v}" for k, v in env.items()), *argv],
+                         stdout=open(cell / "engine.log", "w"), stderr=subprocess.STDOUT, start_new_session=True)
+
+    def stop():
+        try:
+            os.killpg(p.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    w = Watch(e["vram_watch_mb"], stop, None, limit, e["sample_s"]); w.start()
     err = None; recs = []; port = arm.get("port", e["port"])
     try:
         deadline = time.time() + e["load_timeout"]
@@ -419,7 +419,7 @@ def run_serve(e, arm, cell, xdg, name):
                 break
             except OSError:
                 pass
-            if svc("status", svc_name).returncode:
+            if p.poll() is not None:
                 err = "server exited during load"; break
             if time.time() > deadline:
                 err = f"not up after {e['load_timeout']} s"; break
@@ -439,8 +439,11 @@ def run_serve(e, arm, cell, xdg, name):
     except subprocess.TimeoutExpired:
         err = f"harness timeout after {e['cell_timeout']} s"
     finally:
-        svc("stop", svc_name)
-        svc("forget", svc_name)
+        stop()
+        try:
+            p.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGKILL)
         w.done.set(); w.join()
     err = err or w.tripped
     return {"error": err, "records": recs, "invalid": None if err else fallback(cell, e["invalid_markers"]),

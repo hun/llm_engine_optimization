@@ -6,7 +6,7 @@
 
 The first size is a warm-up and is marked `"warmup": true`; leo-ab leaves it out of the summary.
 Every request is greedy (temperature 0), thinking off, `max_tokens` replies, streamed with usage,
-so RustingStrata's serve and Strata's serve get byte-identical requests. Prefill is prompt tokens
+so two engines' servers get byte-identical requests. Prefill is prompt tokens
 over time to first token, decode is (completion tokens - 1) over first-to-last token.
 
 The prompt is a filler paragraph repeated to size, or `--prompt-file` repeated or cut to size.

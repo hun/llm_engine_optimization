@@ -7,3 +7,6 @@
 /.pre-ideas-*/
 
 __pycache__/
+
+# A PR campaign's experiment files stay local; examples/ is what ships.
+/experiments/
