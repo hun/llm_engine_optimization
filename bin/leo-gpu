@@ -20,7 +20,7 @@ and the kernel's per-process list under `/sys/class/kfd/kfd/proc/`. The NVIDIA r
 spawn, so `used_mb()` on NVIDIA is a `nvidia-smi` call, not a cached value: the caller samples it
 every `sample_s` and the stub tests depend on a fresh read.
 """
-import argparse, json, os, subprocess, sys
+import argparse, csv, io, json, os, subprocess, sys
 from pathlib import Path
 
 VRAM_CARD = os.environ.get("LEO_VRAM_CARD")
@@ -69,7 +69,8 @@ def _nvidia_card(device=0):
                 "--format=csv,noheader,nounits"])
     if not out or not out.strip():
         return None
-    idx, name, total, used, free = [x.strip() for x in out.strip().splitlines()[0].split(",")]
+    # nvidia-smi quotes a field that holds a comma or a quote, so read it as CSV, not by splitting.
+    idx, name, total, used, free = next(csv.reader(io.StringIO(out), skipinitialspace=True))
     return {"kind": "nvidia", "name": name, "total_mb": int(total), "used_mb": int(used), "free_mb": int(free)}
 
 
@@ -127,11 +128,10 @@ def _nvidia_holders(device=0):
     if out is None:
         return False, []
     found = []
-    for line in out.strip().splitlines():
-        parts = [x.strip() for x in line.split(",")]
+    for parts in csv.reader(io.StringIO(out), skipinitialspace=True):
         if len(parts) < 3:
             continue
-        pid, name, mb = parts[0], parts[1], parts[2]
+        pid, name, mb = (x.strip() for x in parts[:3])
         try:
             if int(mb) < HOLDER_FLOOR_MB:
                 continue

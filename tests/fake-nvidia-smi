@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# A stand-in for nvidia-smi for the leo-ab tests: one card, memory from FAKE_SMI_TOTAL/FAKE_SMI_USED,
+# one compute process. Answers the two queries leo-gpu makes and nothing else.
+total=${FAKE_SMI_TOTAL:-16304}
+used=${FAKE_SMI_USED:-2000}
+for a in "$@"; do
+  case "$a" in
+    --query-gpu=*) echo "0, Fake RTX, $total, $used, $((total - used))" ;;
+    --query-compute-apps=*) [ "$used" -gt 1024 ] && echo "4242, python, $used" ;;
+  esac
+done

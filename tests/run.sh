@@ -71,6 +71,16 @@ check "serve: exit 0" '[ $rc -eq 0 ]'
 check "serve: warm-up left out, 8000 reported" 'echo "$out" | grep -q "^| 8000 decode" && ! echo "$out" | grep -q "^| 100 "'
 check "serve: no svc record left" '! svc status 2>/dev/null | grep -q "^leo-stub-serve"'
 
+# The preflight asks bin/leo-gpu for the card; a fake nvidia-smi stands in for an NVIDIA box.
+out=$(LEO_GPU=nvidia LEO_NVIDIA_SMI="$REPO/tests/fake-nvidia-smi" FAKE_SMI_USED=2000 \
+  "$REPO/bin/leo-preflight" --json --max-tmpfs-mb 100000 2>&1)
+check "preflight nvidia: reads the card" 'echo "$out" | grep -q "\"vram_free_mb\":14304"'
+check "preflight nvidia: names the holder" 'echo "$out" | grep -q "4242:2000MB:python"'
+check "preflight nvidia: holder makes it busy" 'echo "$out" | grep -q "card held by 4242"'
+out=$(LEO_GPU=nvidia LEO_NVIDIA_SMI="$REPO/tests/fake-nvidia-smi" FAKE_SMI_USED=600 \
+  "$REPO/bin/leo-preflight" --json --max-tmpfs-mb 100000 2>&1)
+check "preflight nvidia: quiet card passes" 'echo "$out" | grep -q "\"ok\":true"'
+
 out=$("$AB" run "$D/fallback.toml" 2>&1); rc=$?
 check "fallback: exit 0" '[ $rc -eq 0 ]'
 check "fallback: fb cells listed INVALID" 'echo "$out" | grep -q "round 1 fb: INVALID"'
