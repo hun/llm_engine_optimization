@@ -1,37 +1,64 @@
 #!/usr/bin/env python3
-"""Profile one engine run with rocprofv3 and print where the kernel time went, or diff two such runs.
+"""Profile one engine run with rocprofv3 or nsys and print where the kernel time went, or diff two such runs.
 
     leo-rocprof run OUTDIR -- rustingstrata bench --model M --gpu --pp 4096 --tg 0 --reps 1
+    leo-rocprof run OUTDIR --tool nsys -- <cmd>       # NVIDIA: nsys profile --stats, then the same table
     leo-rocprof show OUTDIR [--top 25]                # per-kernel table of one profile
     leo-rocprof diff BASE_OUTDIR NEW_OUTDIR [--top 25] # per-kernel ms before/after, largest change first
 
-`run` wraps `rocprofv3 --kernel-trace --stats` and writes into OUTDIR (keep it under runs/, not
-/tmp). `show` and `diff` read the `*kernel_stats.csv` that rocprofv3 writes; an OUTDIR may also be
-that CSV itself. rocprofv3's kernel trace does not contain hipMemcpyAsync, so the time a run spends
-staging weights to the card is not in these tables; compare wall time from leo-ab for that. The trace
-also slows a decode loop several-fold (about 7x on Qwen4-35B-A3B HIP), so per-kernel durations are
-usable but the gaps between kernels are not: a wait for the host (a CPU worker's handshake, a spin on
-moe_combine) reads far longer than it takes untraced. Time those from the engine's own clock.
+`run` wraps `rocprofv3 --kernel-trace --stats` (AMD) or `nsys profile --stats` (NVIDIA) and writes into
+OUTDIR (keep it under runs/, not /tmp). `--tool auto` (the default) picks rocprofv3, then nsys, whichever
+is on the path. `show` and `diff` read the per-kernel table either tool writes: rocprofv3's
+`*kernel_stats.csv`, or the `*cuda_gpu_kern_sum.csv` that `nsys stats` produces; an OUTDIR may also be
+that CSV itself.
+
+Neither trace contains the asynchronous copies (hipMemcpyAsync, cudaMemcpyAsync), so the time a run
+spends staging weights to the card is not in these tables; compare wall time from leo-ab for that. Both
+traces also slow the loop they trace several-fold (about 7x on Qwen4-35B-A3B HIP), so per-kernel
+durations are usable but the gaps between kernels are not: a wait for the host (a CPU worker's
+handshake, a spin on moe_combine) reads far longer than it takes untraced. Time those from the engine's
+own clock.
 """
-import argparse, csv, subprocess, sys
+import argparse, csv, shutil, subprocess, sys
 from pathlib import Path
 
+#: The columns of each tool's per-kernel table, and how to read them.
+COLUMNS = {
+    "rocprof": ("*kernel_stats.csv", "Name", "Calls", "TotalDurationNs"),
+    "nsys": ("*cuda_gpu_kern_sum.csv", "Name", "Instances", "Total Time (ns)"),
+}
 
-def stats(p):
+
+def stats(p, tool=None):
     p = Path(p)
     if p.is_dir():
-        found = sorted(p.rglob("*kernel_stats.csv"))
-        if not found:
-            sys.exit(f"leo-rocprof: no *kernel_stats.csv under {p}")
-        p = found[-1]
+        tools = [tool] if tool else ["rocprof", "nsys"]
+        for t in tools:
+            found = sorted(p.rglob(COLUMNS[t][0]))
+            if found:
+                p, tool = found[-1], t
+                break
+        else:
+            sys.exit(f"leo-rocprof: no per-kernel table under {p} (looked for {', '.join(COLUMNS[t][0] for t in tools)})")
+    if tool is None:
+        # A file named by the tool, or else by its header: nsys writes instances, rocprofv3 calls.
+        tool = "nsys" if "cuda_gpu_kern_sum" in p.name else "rocprof"
+        header = next(csv.reader(open(p)), [])
+        for t, (_, name_col, calls_col, dur_col) in COLUMNS.items():
+            if all(c in header for c in (name_col, calls_col, dur_col)):
+                tool = t
+                break
+    _, name_col, calls_col, dur_col = COLUMNS[tool]
     out = {}
     for r in csv.DictReader(open(p)):
-        out[r["Name"]] = (int(r["Calls"]), int(r["TotalDurationNs"]) / 1e6)
+        if name_col not in r or calls_col not in r or dur_col not in r:
+            sys.exit(f"leo-rocprof: {p} is not a {tool} per-kernel table (no {name_col}/{calls_col}/{dur_col})")
+        out[r[name_col]] = (int(r[calls_col]), int(r[dur_col]) / 1e6)
     return out
 
 
 def show(a):
-    s = stats(a.outdir)
+    s = stats(a.outdir, getattr(a, "tool", None))
     tot = sum(ms for _, ms in s.values())
     print(f"{'ms':>10} {'%':>6} {'calls':>8} {'us/call':>9}  kernel   (total {tot:.1f} ms)")
     for name, (n, ms) in sorted(s.items(), key=lambda kv: -kv[1][1])[:a.top]:
@@ -39,7 +66,7 @@ def show(a):
 
 
 def diff(a):
-    b, n = stats(a.base), stats(a.new)
+    b, n = stats(a.base, getattr(a, "tool", None)), stats(a.new, getattr(a, "tool", None))
     tb, tn = sum(v[1] for v in b.values()), sum(v[1] for v in n.values())
     rows = []
     for k in set(b) | set(n):
@@ -57,9 +84,23 @@ def run(a):
         print("leo-rocprof: note, /tmp is RAM on this machine; traces of long runs are large", file=sys.stderr)
     out.mkdir(parents=True, exist_ok=True)
     cmd = a.cmd[1:] if a.cmd and a.cmd[0] == "--" else a.cmd
-    r = subprocess.run(["rocprofv3", "--kernel-trace", "--stats", "-f", "csv", "-d", str(out), "-o", "run", "--", *cmd])
+    tool = a.tool
+    if tool == "auto":
+        tool = "rocprof" if shutil.which("rocprofv3") else ("nsys" if shutil.which("nsys") else None)
+        if tool is None:
+            print("leo-rocprof: neither rocprofv3 nor nsys is on the path", file=sys.stderr)
+            return 2
+    if tool == "nsys":
+        # --stats writes the kernel summary beside the .nsys-rep; the report name changed across releases.
+        r = subprocess.run(["nsys", "profile", "--stats=true", "-o", str(out / "run"), "--", *cmd])
+        if r.returncode == 0:
+            subprocess.run(["nsys", "stats", "--report", "cuda_gpu_kern_sum", "--format", "csv", f"{out}/run.nsys-rep"],
+                           stdout=(out / "run_cuda_gpu_kern_sum.csv").open("w"), stderr=subprocess.DEVNULL)
+    else:
+        r = subprocess.run(["rocprofv3", "--kernel-trace", "--stats", "-f", "csv", "-d", str(out), "-o", "run", "--", *cmd])
     if r.returncode == 0:
         a.top = 25
+        a.tool = tool
         show(a)
     return r.returncode
 
@@ -68,9 +109,12 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter,
                                  epilog=__doc__.split("\n", 2)[2])
     sp = ap.add_subparsers(dest="cmd_", required=True)
-    r = sp.add_parser("run"); r.add_argument("outdir"); r.add_argument("cmd", nargs=argparse.REMAINDER)
+    r = sp.add_parser("run"); r.add_argument("outdir"); r.add_argument("--tool", choices=("auto", "rocprof", "nsys"), default="auto")
+    r.add_argument("cmd", nargs=argparse.REMAINDER)
     s = sp.add_parser("show"); s.add_argument("outdir"); s.add_argument("--top", type=int, default=25)
+    s.add_argument("--tool", choices=("rocprof", "nsys"), default=None)
     d = sp.add_parser("diff"); d.add_argument("base"); d.add_argument("new"); d.add_argument("--top", type=int, default=25)
+    d.add_argument("--tool", choices=("rocprof", "nsys"), default=None)
     a = ap.parse_args()
     return {"run": run, "show": show, "diff": diff}[a.cmd_](a) or 0
 

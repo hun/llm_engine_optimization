@@ -278,7 +278,7 @@ def promote(rs, e):
     """Copy kernels a cell compiled back into the real cache (content-addressed names, so safe)."""
     eng = ex(e["cache_dir"])
     for ent in rs.iterdir():
-        if ent.is_file() and not ent.is_symlink() and not is_profile(ent.name) and ent.suffix == ".amdgcn":
+        if ent.is_file() and not ent.is_symlink() and not is_profile(ent.name) and ent.suffix in gpus.KERNEL_SUFFIXES:
             dst = eng / ent.name
             if not dst.exists():
                 shutil.copy2(ent, dst)
@@ -291,7 +291,7 @@ def kernel_summary(rs):
     inherited one is a link; only the regular files are new here."""
     if not rs.exists():
         return None
-    rows = [r for p in sorted(rs.iterdir()) if p.is_file() and not p.is_symlink() and p.suffix == ".amdgcn"
+    rows = [r for p in sorted(rs.iterdir()) if p.is_file() and not p.is_symlink() and p.suffix in gpus.KERNEL_SUFFIXES
             for r in kernels.kernels_of(p)]
     if not rows:
         return None

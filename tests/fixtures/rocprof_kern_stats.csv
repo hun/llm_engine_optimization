@@ -1,0 +1,3 @@
+Name,Calls,TotalDurationNs,AverageNs,Percentage
+gemm_q4_k,96,1680000000,17500000,55.4
+attn_prefill_256,96,785000000,8177083,25.9

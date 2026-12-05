@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Resource check for the gfx kernels an A/B compiled: VGPRs, LDS, spills and occupancy steps.
 
-    leo-kernel                          # every *.amdgcn under the engine cache dir
-    leo-kernel kern1.amdgcn kern2.amdgcn
+    leo-kernel                          # every code object under the engine cache dir
+    leo-kernel kern1.amdgcn kern2.cubin
     leo-kernel --json DIR
     leo-kernel --only-spilled DIR       # names with a VGPR spill or private (scratch) bytes
 
@@ -20,6 +20,8 @@ import argparse, json, re, struct, sys
 from collections import Counter
 from pathlib import Path
 
+#: What the engine's cache holds, per backend. Kept here rather than imported so the tool stands alone.
+SUFFIXES = (".amdgcn", ".cubin")
 RDNA = re.compile(r"^gfx1[12]")
 CDNA = re.compile(r"^gfx9")
 GFX = re.compile(rb"gfx[0-9a-f]{3,4}")
@@ -199,7 +201,8 @@ def files(a):
     for p in roots:
         if not p.exists():
             sys.exit(f"leo-kernel: {p} does not exist")
-        found = sorted(p.rglob("*.amdgcn")) if p.is_dir() else [p]
+        # The engine writes one file per compiled variant: .amdgcn from hiprtc, .cubin from NVRTC.
+        found = sorted(q for q in p.rglob("*") if q.suffix in SUFFIXES) if p.is_dir() else [p]
         out += [q for q in found if a.follow_links or not q.is_symlink()]
     return out
 

@@ -97,6 +97,12 @@ check "margin: big over the margin listed" 'echo "$out" | grep -q "big: over the
 check "margin: small not over the margin" '! echo "$out" | grep -q "small: over the margin"'
 check "margin: VRAM headroom row present" 'echo "$out" | grep -q "^| VRAM headroom MB"'
 
+# Both profilers' per-kernel tables read through the same show/diff (the GPU side needs a card).
+out=$("$REPO/bin/leo-rocprof" show "$REPO/tests/fixtures/nsys_kern_sum.csv" 2>&1)
+check "rocprof: reads an nsys kernel table" 'echo "$out" | grep -q "1680.0.*gemm_q4_k"'
+out=$("$REPO/bin/leo-rocprof" diff "$REPO/tests/fixtures/rocprof_kern_stats.csv" "$REPO/tests/fixtures/nsys_kern_sum.csv" 2>&1)
+check "rocprof: diff across the two tables" 'echo "$out" | grep -q "moe_combine"'
+
 out=$("$AB" run "$D/nojson.toml" 2>&1); rc=$?
 check "nojson: reports no bench.json" 'echo "$out" | grep -q "no bench.json written"'
 
