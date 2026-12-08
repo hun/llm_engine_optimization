@@ -11,7 +11,7 @@
 #               hipMemGetInfo does not, and a run sized from it crashed the driver on 2026-11-23.
 #               Default floor 3072 MB.
 #   load        1-minute loadavg. A regression suite or rsync in the background moved results by
-#               4-30 %. Default ceiling 3.0.
+#               4-30 %. Default ceiling: a quarter of the threads, at least 3.0.
 #   ports       a listener on an engine port means another server holds (or is loading onto) the
 #               card. Default 8081 8082 8083 8090.
 #   engines     the engine binaries a run starts, by exact process name: rustingstrata by default
@@ -29,7 +29,8 @@
 set -euo pipefail
 
 VRAM_FREE_MB=${LEO_VRAM_FREE_MB:-3072}
-MAX_LOAD=${LEO_MAX_LOAD:-3.0}
+# Quiet means about a quarter of the threads busy: 3.0 on 12 threads, more on a bigger CPU.
+MAX_LOAD=${LEO_MAX_LOAD:-$(awk -v n="$(nproc)" 'BEGIN{l=n/4; if(l<3)l=3; printf "%.1f", l}')}
 MAX_TMPFS_MB=${LEO_MAX_TMPFS_MB:-4096}
 PORTS="8081 8082 8083 8090"
 ENGINES=${LEO_ENGINES-rustingstrata,strata}
@@ -57,6 +58,7 @@ eval "$("$HERE/leo-gpu" --device "$DEVICE" --shell)" || true
 vram_total=${vram_total:-0}
 vram_used=${vram_used:-0}
 vram_kind=${vram_kind:-none}
+vram_name=${vram_name:-}
 holder=${holder:-}
 holder_readable=${holder_readable:-false}
 vram_free=$(( vram_total - vram_used ))
@@ -101,11 +103,11 @@ case "$MODE" in
   json)
     vram_holder=$(printf '%s' "$holder" | sed 's/[\\"\t\r]/ /g')
     [ "$holder_readable" = true ] || vram_holder="(kernel process list not readable: aggregate VRAM only)"
-    printf '{"ok":%s,"vram_used_mb":%d,"vram_total_mb":%d,"vram_free_mb":%d,"load1":%s,"mem_available_mb":%d,"tmpfs_used_mb":%d,"busy_ports":"%s","engine_pids":"%s","holder":"%s","clock":"%s","reasons":"%s"}\n' \
-      "$ok" "$vram_used" "$vram_total" "$vram_free" "$load" "$mem_avail" "$tmpfs_used" "$busy_ports" "$engines" "$vram_holder" "$clock" \
+    printf '{"ok":%s,"vram_kind":"%s","vram_name":"%s","vram_used_mb":%d,"vram_total_mb":%d,"vram_free_mb":%d,"load1":%s,"mem_available_mb":%d,"tmpfs_used_mb":%d,"busy_ports":"%s","engine_pids":"%s","holder":"%s","clock":"%s","reasons":"%s"}\n' \
+      "$ok" "$vram_kind" "$(printf '%s' "$vram_name" | sed 's/[\\"\t\r]/ /g')" "$vram_used" "$vram_total" "$vram_free" "$load" "$mem_avail" "$tmpfs_used" "$busy_ports" "$engines" "$vram_holder" "$clock" \
       "$(IFS=';'; echo "${reasons[*]:-}")" ;;
   text)
-    line="vram free ${vram_free}/${vram_total} MB  load ${load}  ram avail ${mem_avail} MB  /tmp ${tmpfs_used} MB  cpu ${clock}"
+    line="${vram_kind}${vram_name:+ $vram_name} vram free ${vram_free}/${vram_total} MB  load ${load}  ram avail ${mem_avail} MB  /tmp ${tmpfs_used} MB  cpu ${clock}"
     if $ok; then echo "ok    $line"; else echo "BUSY  $line  -- $(IFS=';'; echo "${reasons[*]}")"; fi ;;
 esac
 $ok

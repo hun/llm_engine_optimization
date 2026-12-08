@@ -81,6 +81,18 @@ out=$(LEO_GPU=nvidia LEO_NVIDIA_SMI="$REPO/tests/fake-nvidia-smi" FAKE_SMI_USED=
   "$REPO/bin/leo-preflight" --json --max-tmpfs-mb 100000 --max-load 999 2>&1)
 check "preflight nvidia: quiet card passes" 'echo "$out" | grep -q "\"ok\":true"'
 
+# A cold first cell is named, and `warmup = true` absorbs it: the throwaway cell takes the cold start.
+out=$(STUB_COLD_FILE="$D/cold-marker" "$AB" run "$D/cold.toml" 2>&1); rc=$?
+check "cold: exit 0" '[ $rc -eq 0 ]'
+check "cold: spread warning names the round and the fix" 'echo "$out" | grep -q "warning: base cells differ.*pp512 prefill (low in round 1).*warmup = true"'
+out=$(STUB_COLD_FILE="$D/cold-marker2" "$AB" run "$D/warmup.toml" 2>&1); rc=$?
+check "warmup: exit 0" '[ $rc -eq 0 ]'
+check "warmup: runs first, then ABBA" '[ "$(echo "$out" | grep -oE "^  (warmup|round [0-9]) (base|fast)" | tr -s " " | tr "\n" ,)" = " warmup base, round 1 base, round 1 fast, round 2 fast, round 2 base," ]'
+check "warmup: counted as no measurement" 'echo "$out" | grep -q "cells ok 4 of 4"'
+check "warmup: cold start does not trigger the spread warning" '! echo "$out" | grep -q "cells differ by over"'
+out=$("$AB" run "$D/warmup.toml" --dry-run 2>&1)
+check "warmup: dry run lists it" 'echo "$out" | grep -q "^  warmup base"'
+
 out=$("$AB" run "$D/fallback.toml" 2>&1); rc=$?
 check "fallback: exit 0" '[ $rc -eq 0 ]'
 check "fallback: fb cells listed INVALID" 'echo "$out" | grep -q "round 1 fb: INVALID"'
@@ -96,6 +108,35 @@ check "margin: exit 0" '[ $rc -eq 0 ]'
 check "margin: big over the margin listed" 'echo "$out" | grep -q "big: over the margin"'
 check "margin: small not over the margin" '! echo "$out" | grep -q "small: over the margin"'
 check "margin: VRAM headroom row present" 'echo "$out" | grep -q "^| VRAM headroom MB"'
+
+# A small AMD iGPU beside an NVIDIA card: auto picks the bigger card, and either can be forced.
+mkdir -p "$D/igpu"
+printf '%s' "$((512 * 1048576))" > "$D/igpu/mem_info_vram_total"
+printf '%s' "$((15 * 1048576))" > "$D/igpu/mem_info_vram_used"
+gpu() { LEO_VRAM_CARD=$D/igpu LEO_NVIDIA_SMI="$REPO/tests/fake-nvidia-smi" "$@" "$REPO/bin/leo-gpu"; }
+check "gpu auto: iGPU beside a 12 GB NVIDIA card picks the NVIDIA card" 'gpu env FAKE_SMI_TOTAL=12288 | grep -q "\"kind\": \"nvidia\""'
+check "gpu auto: a bigger AMD card wins over a small NVIDIA one" 'gpu env FAKE_SMI_TOTAL=256 | grep -q "\"kind\": \"amd\""'
+check "gpu amd forced" 'gpu env LEO_GPU=amd FAKE_SMI_TOTAL=12288 | grep -q "\"kind\": \"amd\""'
+out=$(LEO_VRAM_CARD=$D/igpu LEO_NVIDIA_SMI="$REPO/tests/fake-nvidia-smi" FAKE_SMI_TOTAL=12288 FAKE_SMI_USED=600 \
+  "$REPO/bin/leo-preflight" --max-tmpfs-mb 100000 --max-load 999 2>&1)
+check "preflight: names the card it chose" 'echo "$out" | grep -q "^ok    nvidia Fake RTX vram free"'
+
+# A cubin named by hash: the SM comes from e_flags (bits 8-15), here 0x6005604 as on an sm_86 cubin.
+python3 -I - "$D/0235ddf2f450379e.cubin" <<'EOF2'
+import struct, sys
+h = bytearray(64)
+h[:8] = b"\x7fELF\x02\x01\x01\x00"
+struct.pack_into("<I", h, 48, 0x6005604)
+open(sys.argv[1], "wb").write(bytes(h))
+EOF2
+cat > "$D/cuobin-hash-cuobjdump" <<'EOF2'
+#!/usr/bin/env bash
+cat "$REPO/tests/fixtures/cuobjdump-real-sm86.txt"
+EOF2
+mkdir -p "$D/cuobin2"; cp "$D/cuobin-hash-cuobjdump" "$D/cuobin2/cuobjdump"; chmod +x "$D/cuobin2/cuobjdump"
+sed -i "s#\$REPO#$REPO#" "$D/cuobin2/cuobjdump"
+out=$(PATH="$D/cuobin2:$PATH" "$REPO/bin/leo-kernel" --block 256 --json "$D/0235ddf2f450379e.cubin" 2>&1)
+check "kernel cuda: SM read from the ELF header of a hash-named cubin" 'echo "$out" | grep -q "\"gfx\": \"sm_86\"" && echo "$out" | grep -q "waves_or_blocks"'
 
 # Both profilers' per-kernel tables read through the same show/diff (the GPU side needs a card).
 # The CUDA reader: a fake cuobjdump answers, so the parse and the blocks-per-SM model are checked here.

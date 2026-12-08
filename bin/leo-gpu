@@ -9,8 +9,10 @@ Every tool that needs a card fact loads this file and calls it; no other file ma
 `/sys/class/drm`, run `nvidia-smi`, or name a kernel suffix. The rule is what makes a port one file
 instead of six. `docs/PORTING.md` is the plan and the reason.
 
-The vendor comes from `LEO_GPU=amd|nvidia|auto` (default auto), in that order: AMD if the driver's
-sysfs counter exists, else NVIDIA if `nvidia-smi` answers, else no card. `LEO_VRAM_CARD` names a
+The vendor comes from `LEO_GPU=amd|nvidia|auto` (default auto). With auto, the card with the larger
+total VRAM wins when both the AMD sysfs counter and `nvidia-smi` answer, so a Ryzen iGPU (512 MB) does
+not hide an NVIDIA card; with one of them, that one; with neither, no card. The preflight line names
+the card it chose. `LEO_VRAM_CARD` names a
 directory holding `mem_info_vram_total` and `mem_info_vram_used` instead of the card's node, and
 `LEO_NVIDIA_SMI` names the program to ask, which is how the tests run without a card.
 
@@ -76,13 +78,17 @@ def _nvidia_card(device=0):
 
 def card(device=0):
     """The card as a dict with kind, name and total/used/free MB, or None when there is no counter."""
+    amd = nv = None
     if FORCE in ("amd", "auto"):
-        c = _amd_card()
-        if c:
-            return {**c, "free_mb": c["total_mb"] - c["used_mb"]}
+        amd = _amd_card()
+        if amd:
+            amd = {**amd, "free_mb": amd["total_mb"] - amd["used_mb"]}
     if FORCE in ("nvidia", "auto"):
-        return _nvidia_card(device)
-    return None
+        nv = _nvidia_card(device)
+    # With both, the bigger card is the one a model runs on: a Ryzen iGPU shows a 512 MB counter beside an NVIDIA card.
+    if amd and nv:
+        return amd if amd["total_mb"] > nv["total_mb"] else nv
+    return amd or nv
 
 
 def used_mb(device=0):
@@ -168,6 +174,7 @@ def main():
         print(f"vram_total={c['total_mb'] if c else 0}")
         print(f"vram_used={c['used_mb'] if c else 0}")
         print(f"vram_kind={q(c['kind'] if c else 'none')}")
+        print(f"vram_name={q(c['name'] if c else '')}")
         print(f"holder_readable={'true' if readable else 'false'}")
         print(f"holder={q(' '.join(hs))}")
         return 0

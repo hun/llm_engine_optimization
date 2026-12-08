@@ -33,7 +33,8 @@ from the same profile, and the user's own profile is not changed by the runs. Co
 cell adds are copied back to the real cache, so only the first cell of a new binary compiles.
 
 Keys beyond the defaults: `flag_ok` (names whose flags `bin bench --help` must list; exit 4 otherwise),
-`kernel_resources` (store each cell's VGPR/LDS/spill summary), `reply_check` (compare greedy replies
+`kernel_resources` (store each cell's VGPR/LDS/spill summary), `warmup` (false; run one throwaway cell of the first arm before round 1, for a model that does not fit in RAM or a cold disk cache; it is
+not in the medians or the noise floor), `reply_check` (compare greedy replies
 between arms; default on). A serve arm whose reply text differs from the base arm's is named in the
 summary, because a faster arm that answers differently is not a like-for-like gain.
 
@@ -88,9 +89,10 @@ def load_exp(path):
     e.setdefault("load_timeout", 900)
     e.setdefault("cell_timeout", 3600)
     e.setdefault("settle_s", 300)
-    e.setdefault("vram_watch_mb", 1024)
+    e.setdefault("vram_watch_mb", 256)
     e.setdefault("vram_margin_mb", None)
     e.setdefault("sample_s", 2.0)
+    e.setdefault("warmup", False)
     e.setdefault("invalid_markers", ["falling back to host chunk path", "runs on the CPU"])
     e.setdefault("allow_differ", [])
     e.setdefault("preflight", [])
@@ -110,6 +112,8 @@ def load_exp(path):
 def cells(e):
     order = [a["label"] for a in e["arm"]]
     out = []
+    if e["warmup"]:
+        out.append((0, order[0]))  # round 0: a throwaway cell, so the first measured cell is not a cold start
     for r in range(e["rounds"]):
         for lab in (order if r % 2 == 0 else order[::-1]):
             out.append((r + 1, lab))
@@ -200,9 +204,11 @@ def preflight(e, settle):
         pf = json.loads(r.stdout)
         if pf["ok"] or time.time() >= deadline:
             return pf
-        if pf["reasons"] != said:
+        # A changing load number is not a new reason: compare the text with its numbers blanked.
+        kind = re.sub(r"\d+(\.\d+)?", "#", pf["reasons"])
+        if kind != said:
             print(f"    waiting (up to {int(deadline - time.time())} s): {pf['reasons']}", flush=True)
-            said = pf["reasons"]
+            said = kind
         time.sleep(5)
 
 
@@ -566,11 +572,31 @@ def clock_lines(res):
     return out
 
 
+def outlier_lines(res, labels, vals, warmup, limit=30.0):
+    """One line per arm whose cells of one metric spread over `limit` %: usually a cold first cell, which also sets the noise floor."""
+    out = []
+    for lab in labels:
+        hits = []
+        for k, v in vals[lab].items():
+            if k.endswith(("prefill", "decode")) and len(v) > 1 and statistics.median(v):
+                if (max(v) - min(v)) / statistics.median(v) * 100 > limit:
+                    cell = next(c for c in res if c["label"] == lab and metrics(c).get(k) == min(v))
+                    hits.append(f"{k} (low in round {cell['round']})")
+        if hits:
+            out.append(f"- warning: {lab} cells differ by over {limit:g}% in {', '.join(hits)}; "
+                       + ("see whether a cell ran cold." if warmup else
+                          "a cold first cell would do this; try `warmup = true`."))
+    return out
+
+
 def summary(rundir):
     e = load_exp(rundir / "experiment.toml")
     res = [json.loads(l) for l in (rundir / "results.jsonl").read_text().splitlines() if l.strip()] \
         if (rundir / "results.jsonl").exists() else []
     labels = [a["label"] for a in e["arm"]]
+    warm = [c for c in res if c["round"] == 0]
+    res = [c for c in res if c["round"] != 0]  # the warmup cell is not a measurement
+    ncells = len([c for c in cells(e) if c[0]])
     vals = {lab: {} for lab in labels}
     for c in res:
         if c.get("error") or c.get("invalid"):
@@ -590,7 +616,7 @@ def summary(rundir):
 
     lines = [f"# {e['name']}  ({rundir})", "",
              f"mode {e['mode']}, {e['rounds']} rounds, profile {e['profile']}; "
-             f"cells ok {sum(1 for c in res if not c.get('error') and not c.get('invalid'))} of {len(cells(e))}, "
+             f"cells ok {sum(1 for c in res if not c.get('error') and not c.get('invalid'))} of {ncells}, "
              f"failed {sum(1 for c in res if c.get('error'))}, invalid {sum(1 for c in res if c.get('invalid'))}", ""]
     hdr = ["metric", f"{base} (median, spread)"] + [f"{lab} (median, vs {base})" for lab in labels[1:]]
     lines += ["| " + " | ".join(hdr) + " |", "|" + "---|" * len(hdr)]
@@ -621,6 +647,10 @@ def summary(rundir):
                       f"{', '.join(who)} is that arm's own point, not a comparison."]
     if res and all(len(vals[base].get(k, [])) < 2 for k in keys):
         lines += ["", f"Only one {base} cell succeeded: no noise floor. Use rounds >= 2."]
+    for c in warm:
+        if c.get("error"):
+            lines.append(f"- warmup {c['label']}: FAILED, {c['error']}")
+    lines += outlier_lines(res, labels, vals, e["warmup"])
     for c in res:
         if c.get("error"):
             lines.append(f"- round {c['round']} {c['label']}: FAILED, {c['error']}")
@@ -655,7 +685,7 @@ def run(exp_path, dry, rundir=None):
         print(f"{len(todo)} cells, mode {e['mode']}, profile {e['profile']}, results under {RUNS / e['name']}/<stamp>/")
         for r, lab in todo:
             argv, env = command(e, arm_of(e, lab), Path("<cell>/xdg"), Path("<cell>/bench.json"))
-            print(f"  round {r} {lab:12s} {shell(argv, env)}")
+            print(f"  {'warmup' if r == 0 else 'round ' + str(r)} {lab:12s} {shell(argv, env)}")
         return 0
     bad_flags = flag_check(e)
     if bad_flags:
@@ -715,7 +745,7 @@ def run(exp_path, dry, rundir=None):
                 f.write(json.dumps(c) + "\n")
             m = metrics(c)
             tag = f"FAILED {c['error']}" if c["error"] else (f"INVALID: {c['invalid']}" if c.get("invalid") else "")
-            print(f"  round {r} {lab:12s} {tag} "
+            print(f"  {'warmup' if r == 0 else 'round ' + str(r)} {lab:12s} {tag} "
                   + "  ".join(f"{k} {v}" for k, v in m.items()), flush=True)
             progress("step")
             mm = mismatch(e, [json.loads(l) for l in resf.read_text().splitlines()])

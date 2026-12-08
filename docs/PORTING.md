@@ -48,9 +48,9 @@ mid-cell and expects the sampler to trip (`tests/stub-engine:19-21`, `tests/marg
 `(kernel process list not readable: aggregate VRAM only)` (`bin/leo-preflight:81-83,117`). A plain
 list cannot express that, and step 2 promises the JSON stays as it is.
 
-The provider picks a vendor from `LEO_GPU=amd|nvidia|auto` (default `auto`), in that order: AMD if
-`/sys/class/drm/card*/device/mem_info_vram_total` exists, else NVIDIA if `nvidia-smi` answers, else
-no card. Each reader can be redirected for a test: `LEO_VRAM_CARD` keeps its present meaning (a
+The provider picks a vendor from `LEO_GPU=amd|nvidia|auto` (default `auto`): AMD if
+`/sys/class/drm/card*/device/mem_info_vram_total` exists, NVIDIA if `nvidia-smi` answers, else no card.
+When both answer, the card with the larger total VRAM wins (a Ryzen iGPU has 512 MB). Each reader can be redirected for a test: `LEO_VRAM_CARD` keeps its present meaning (a
 directory holding `mem_info_vram_total` and `mem_info_vram_used`), and `LEO_NVIDIA_SMI` points at a
 fake `nvidia-smi`.
 

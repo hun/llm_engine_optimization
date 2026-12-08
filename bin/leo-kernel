@@ -209,6 +209,23 @@ def cuda_resources(name, reg, smem_b, local_b, stack_b, arch, block):
     return row
 
 
+def elf_sm(path):
+    """`sm_NN` from a CUDA ELF's e_flags (bits 8-15 hold the SM number), or "" for a file that is not one.
+
+    An engine that names its cubins by hash leaves nothing else to read the target from."""
+    try:
+        with open(path, "rb") as f:
+            h = f.read(64)
+    except OSError:
+        return ""
+    if len(h) < 52 or h[:4] != b"\x7fELF" or h[4] not in (1, 2) or h[5] not in (1, 2):
+        return ""
+    off = 48 if h[4] == 2 else 36  # e_flags: after e_entry/e_phoff/e_shoff, which are 8 bytes each in ELF64
+    flags = int.from_bytes(h[off:off + 4], "little" if h[5] == 1 else "big")
+    sm = (flags >> 8) & 0xFF
+    return f"sm_{sm}" if sm else ""
+
+
 def cuda_rows(path, block=None, arch=""):
     """The kernels of one cubin via `cuobjdump -res-usage`; None when the tool is absent or refuses it."""
     tool = shutil.which("cuobjdump")
@@ -218,7 +235,10 @@ def cuda_rows(path, block=None, arch=""):
     r = subprocess.run([tool, "-res-usage", str(path)], capture_output=True, text=True)
     if r.returncode:
         return None
-    # The text does not name the target. A cache may name it in the file name; otherwise the caller passes it.
+    # The text does not name the target. The ELF header does, else a cache may name it in the file name;
+    # otherwise the caller passes it.
+    if not arch:
+        arch = elf_sm(path)
     if not arch:
         m = re.search(r"[Ss][Mm](\d+)", Path(path).name)
         if m:

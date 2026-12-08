@@ -66,9 +66,10 @@ session, because two agents on one card measured 39.8 against 51.2 tok/s on the 
 
 `leo-preflight` prints one line and exits 1 when a run now would not be comparable: under 3 GB of VRAM
 free by the card's sysfs counter (which, unlike `hipMemGetInfo`, counts the desktop), 1-minute load
-3 or more, a listener on an engine port (8081 8082 8083 8090), a `rustingstrata` or `strata` process,
+of a quarter of the threads or more (3 at least), a listener on an engine port (8081 8082 8083 8090), a `rustingstrata` or `strata` process,
 or more than 4 GB held in `/tmp`. `--json` gives the same facts for a log; thresholds are flags or
-`LEO_VRAM_FREE_MB`, `LEO_MAX_LOAD`, `LEO_MAX_TMPFS_MB`.
+`LEO_VRAM_FREE_MB`, `LEO_MAX_LOAD`, `LEO_MAX_TMPFS_MB`. With an AMD iGPU and an NVIDIA card, the larger card
+is used and the line names it; `LEO_GPU=amd|nvidia` forces one.
 
 ## Compare two settings
 
@@ -104,11 +105,13 @@ from the test run against a stub engine, not a real measurement:
 | pp512 decode | 50.05 (±3.0%) | 60.8 (+21.5%) |
 ```
 
-A delta no larger than the spread is printed as `within noise`. Before each cell it runs
+A delta no larger than the spread is printed as `within noise`. A first cell that runs cold (a model bigger
+than RAM, a cold disk cache) widens that spread; `warmup = true` runs one throwaway cell of the first arm
+before round 1 and leaves it out of the medians. The summary warns when an arm's cells differ by over 30 %. Before each cell it runs
 `leo-preflight` (waiting up to `settle_s`, 60 s, for the previous process to release the card) and
 stops when the check fails; `leo-ab resume RUNDIR` continues from the first missing cell. During a cell
 it samples VRAM every 2 s, records the peak, and stops the engine when free VRAM drops under
-`vram_watch_mb` (1024). It stops the series when two arms' bench records differ in ctx, chunk, kv,
+`vram_watch_mb` (256; keep it under the engine's own VRAM margin, or a full card stops every cell). It stops the series when two arms' bench records differ in ctx, chunk, kv,
 mtp, tg, reps, backend or model although no arm sets that flag, because that is a configuration
 mistake and not a result. A field the engine derives from an arm's flag counts as set: two arms with
 different `--pp` have different ctx (pp plus the model's reserve) and that is the experiment. List
