@@ -138,6 +138,11 @@ sed -i "s#\$REPO#$REPO#" "$D/cuobin2/cuobjdump"
 out=$(PATH="$D/cuobin2:$PATH" "$REPO/bin/leo-kernel" --block 256 --json "$D/0235ddf2f450379e.cubin" 2>&1)
 check "kernel cuda: SM read from the ELF header of a hash-named cubin" 'echo "$out" | grep -q "\"gfx\": \"sm_86\"" && echo "$out" | grep -q "waves_or_blocks"'
 
+# Without cuobjdump the message still names the target read from the header.
+mkdir -p "$D/nocuobin"
+out=$(PATH="$D/nocuobin:/usr/bin:/bin" "$REPO/bin/leo-kernel" "$D/0235ddf2f450379e.cubin" 2>&1)
+check "kernel cuda: no cuobjdump still names the target" 'echo "$out" | grep -q "cuobjdump is not on the path (target sm_86)"'
+
 # Both profilers' per-kernel tables read through the same show/diff (the GPU side needs a card).
 # The CUDA reader: a fake cuobjdump answers, so the parse and the blocks-per-SM model are checked here.
 mkdir -p "$D/cuobin"

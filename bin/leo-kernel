@@ -228,13 +228,6 @@ def elf_sm(path):
 
 def cuda_rows(path, block=None, arch=""):
     """The kernels of one cubin via `cuobjdump -res-usage`; None when the tool is absent or refuses it."""
-    tool = shutil.which("cuobjdump")
-    if not tool:
-        print(f"leo-kernel: {path}: cuobjdump is not on the path", file=sys.stderr)
-        return None
-    r = subprocess.run([tool, "-res-usage", str(path)], capture_output=True, text=True)
-    if r.returncode:
-        return None
     # The text does not name the target. The ELF header does, else a cache may name it in the file name;
     # otherwise the caller passes it.
     if not arch:
@@ -243,6 +236,14 @@ def cuda_rows(path, block=None, arch=""):
         m = re.search(r"[Ss][Mm](\d+)", Path(path).name)
         if m:
             arch = "sm_" + m.group(1)
+    tool = shutil.which("cuobjdump")
+    if not tool:
+        print(f"leo-kernel: {path}: cuobjdump is not on the path"
+              + (f" (target {arch})" if arch else ""), file=sys.stderr)
+        return None
+    r = subprocess.run([tool, "-res-usage", str(path)], capture_output=True, text=True)
+    if r.returncode:
+        return None
     rows, name, kv = [], None, {}
     for line in r.stdout.splitlines():
         if line.startswith(" Function "):
