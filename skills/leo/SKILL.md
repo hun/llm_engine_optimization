@@ -30,6 +30,9 @@ bin/leo-ab run experiments/x.toml          # the measurement; results in runs/<n
 bin/leo-cells --verdict kept --why "..." runs/<name>/<stamp>
 ```
 
+A run outside `leo-ab` goes through `bin/leo-watch -o runs/x -- command`, which records the peak VRAM, load, power and
+memory over the whole run. State the peak VRAM of both sides whenever two runs are compared.
+
 When a server or another process holds the card, name it (`ss -ltnp`, `rocm-smi --showmeminfo vram` on
 AMD, `nvidia-smi --query-compute-apps` on NVIDIA) and stop. Do not stop a process you did not start unless
 the user asks for that one. `LEO_GPU=amd|nvidia|auto` selects the reader `bin/leo-gpu` uses.

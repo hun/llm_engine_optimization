@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Run a command and record what the machine did meanwhile.
+
+    leo-watch -o runs/qwen-a -- rustingstrata bench ...     # writes runs/qwen-a.csv and runs/qwen-a.json
+    leo-watch --show runs/*.json                            # one line a run, to compare runs side by side
+
+Samples every --interval s (0.25) from before the command starts until it ends: card VRAM, GPU and memory controller
+load, power, temperatures and clocks (AMD and NVIDIA, through `leo-gpu`; GTT on AMD only), CPU load, available RAM,
+and the RSS and disk reads of the command with its children. The summary goes to stderr, so the command's output stays usable; the exit status is
+the command's. The CSV has the wall clock, to match it with an engine's log.
+
+VRAM counts the whole card, desktop included; "before" is the value at the start. RSS includes mapped model pages.
+LEO_GPU=amd|nvidia picks the card as for the other tools; without a card the GPU columns are missing.
+"""
+import argparse, csv, importlib.machinery, importlib.util, json, os, signal, subprocess, sys, threading, time
+from pathlib import Path
+
+MB = 1 << 20
+
+
+def load_gpu():
+    loader = importlib.machinery.SourceFileLoader("leo_gpu", str(Path(__file__).resolve().parent / "leo-gpu"))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    sys.dont_write_bytecode = True
+    loader.exec_module(mod)
+    return mod
+
+
+def cpu():
+    v = [int(x) for x in Path("/proc/stat").read_text().split("\n", 1)[0].split()[1:9]]
+    return sum(v), v[3] + v[4]
+
+
+def tree(pid):
+    kids, todo, out = {}, [pid], []
+    for p in Path("/proc").glob("[0-9]*/stat"):
+        try: kids.setdefault(int(p.read_text().rsplit(")", 1)[1].split()[1]), []).append(int(p.parent.name))
+        except (OSError, IndexError, ValueError): pass
+    while todo: out.append(todo.pop()); todo += kids.get(out[-1], [])
+    return out
+
+
+def procs(pid, reads):
+    """RSS of the tree in MB; the bytes each process read from disk go into `reads`, which outlives the process."""
+    rss = 0
+    for p in tree(pid):
+        try:
+            rss += int(Path(f"/proc/{p}/statm").read_text().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+            reads[p] = int(Path(f"/proc/{p}/io").read_text().split("read_bytes: ")[1].split()[0])
+        except (OSError, IndexError): pass
+    return rss // MB
+
+
+def mem_available():
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        if line.startswith("MemAvailable"): return int(line.split()[1]) >> 10
+
+
+def summary(rows, wall, status, cmd, card):
+    out = dict(cmd=cmd, exit=status, seconds=round(wall, 1), samples=len(rows), card=card and card["name"], vram_total_mb=card and card["total_mb"])
+    for k in rows[-1]:
+        v = [r[k] for r in rows if r[k] is not None]
+        if k not in ("time", "t") and v: out[k] = dict(first=v[0], min=min(v), mean=round(sum(v) / len(v), 1), max=max(v))
+    return out
+
+
+def line(name, s):
+    g = lambda k, w: s.get(k, {}).get(w, float("nan"))
+    hot = "junction" if "junction_c" in s else "gpu"
+    gpu = (f"VRAM MB before {g('vram_mb', 'first'):.0f} peak {g('vram_mb', 'max'):.0f} of {s['vram_total_mb']:.0f}, GPU {g('gpu_pct', 'mean'):.0f}%, "
+           f"{g('power_w', 'mean'):.0f} W (max {g('power_w', 'max'):.0f}), {hot} max {g(hot + '_c', 'max'):.0f} C") if "vram_mb" in s else "no GPU counters"
+    return (f"{name}: {s['seconds']:.0f} s, {gpu}, "
+            f"CPU {g('cpu_pct', 'mean'):.0f}%, RAM free min {g('ram_free_mb', 'min'):.0f}, RSS max {g('rss_mb', 'max'):.0f}, read {g('read_mb', 'max'):.0f} MB, exit {s['exit']}")
+
+
+def main():
+    a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    a.add_argument("-o", "--out", type=Path, help="write OUT.csv (every sample) and OUT.json (first, min, mean, max)")
+    a.add_argument("-i", "--interval", type=float, default=0.25, help="seconds between samples (default 0.25)")
+    a.add_argument("--show", nargs="+", type=Path, metavar="JSON", help="print the summary line of earlier runs")
+    a.add_argument("cmd", nargs=argparse.REMAINDER, help="-- command and its arguments")
+    a = a.parse_args()
+    if a.show:
+        for p in a.show: print(line(p.stem, json.loads(p.read_text())))
+        return 0
+    cmd = a.cmd[1:] if a.cmd[:1] == ["--"] else a.cmd
+    if not cmd or a.interval <= 0: sys.exit("leo-watch: give a command after --, and an interval above 0")
+    sens = load_gpu().Sensors(a.interval)
+    reads, rows, t0, last, done = {}, [], time.time(), [cpu()], threading.Event()
+
+    def sample(pid):
+        now, c = time.time(), cpu()
+        total, idle = c[0] - last[0][0], c[1] - last[0][1]
+        last[0] = c
+        rows.append(dict(time=time.strftime("%H:%M:%S", time.localtime(now)), t=round(now - t0, 2), **sens.read(),
+                         cpu_pct=round(100 * (1 - idle / total), 1) if total > 0 else None, ram_free_mb=mem_available(),
+                         rss_mb=procs(pid, reads) if pid else None, read_mb=sum(reads.values()) // MB))
+
+    def loop(pid):
+        while not done.wait(a.interval): sample(pid)
+
+    sample(None)
+    try: p = subprocess.Popen(cmd)
+    except OSError as e:
+        sens.close()
+        sys.exit(f"leo-watch: {e}")
+    for s in (signal.SIGINT, signal.SIGTERM): signal.signal(s, lambda n, _: p.send_signal(n))
+    th = threading.Thread(target=loop, args=(p.pid,), daemon=True)
+    th.start()
+    status = p.wait()
+    done.set(); th.join(); sens.close()
+    s = summary(rows, time.time() - t0, status, cmd, sens.card)
+    if a.out:
+        a.out.parent.mkdir(parents=True, exist_ok=True)
+        with open(f"{a.out}.csv", "w", newline="") as f:
+            w = csv.DictWriter(f, rows[0]); w.writeheader(); w.writerows(rows)
+        Path(f"{a.out}.json").write_text(json.dumps(s, indent=1))
+    print(line(a.out.name if a.out else "leo-watch", s), file=sys.stderr)
+    return status if status >= 0 else 128 - status
+
+
+if __name__ == "__main__":
+    sys.exit(main())

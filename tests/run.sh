@@ -121,6 +121,21 @@ out=$(LEO_VRAM_CARD=$D/igpu LEO_NVIDIA_SMI="$REPO/tests/fake-nvidia-smi" FAKE_SM
   "$REPO/bin/leo-preflight" --max-tmpfs-mb 100000 --max-load 999 2>&1)
 check "preflight: names the card it chose" 'echo "$out" | grep -q "^ok    nvidia Fake RTX vram free"'
 
+# leo-watch: the command's exit status, the peak from the running nvidia-smi, a missing sensor, and no reader left behind.
+nv() { LEO_GPU=nvidia LEO_NVIDIA_SMI="$REPO/tests/fake-nvidia-smi" "$@"; }
+out=$(nv "$REPO/bin/leo-watch" -i 0.1 -o "$D/watch/nv" -- bash -c 'sleep 1; exit 3' 2>&1); rc=$?
+check "watch: passes the exit status on" '[ $rc -eq 3 ]'
+check "watch nvidia: before and peak VRAM" 'echo "$out" | grep -q "VRAM MB before 2000 peak 3000 of 16304, GPU 97%, 213 W (max 213), gpu max 71 C"'
+check "watch nvidia: a sensor the card lacks stays empty" 'python3 -I -c "import csv,sys; r=list(csv.DictReader(open(sys.argv[1]))); sys.exit(not (len(r) > 4 and all(x[\"sclk_mhz\"] == \"\" and x[\"mclk_mhz\"] == \"10501.0\" for x in r)))" "$D/watch/nv.csv"'
+check "watch nvidia: its nvidia-smi is gone" '! pgrep -f "$REPO/tests/fake-nvidia-smi.*-lms" >/dev/null'
+nv env FAKE_SMI_LINES=3 "$REPO/bin/leo-watch" -i 0.1 -o "$D/watch/dead" -- sleep 1 2>/dev/null
+check "watch nvidia: no stale values once nvidia-smi ends" 'python3 -I -c "import csv,sys; r=list(csv.DictReader(open(sys.argv[1]))); sys.exit(not (r[0][\"vram_mb\"] and not r[-1][\"vram_mb\"]))" "$D/watch/dead.csv"'
+out=$(LEO_GPU=amd LEO_VRAM_CARD=$D/card "$REPO/bin/leo-watch" -- sleep 0.6 2>&1)
+check "watch amd: reads the card's directory" 'echo "$out" | grep -q "VRAM MB before 1000 peak 1000 of 16000"'
+out=$(LEO_GPU=nvidia LEO_NVIDIA_SMI=/nonexistent "$REPO/bin/leo-watch" -- true 2>&1); rc=$?
+check "watch: runs without a card" '[ $rc -eq 0 ] && echo "$out" | grep -q "no GPU counters"'
+check "watch: --show prints a saved run" '"$REPO/bin/leo-watch" --show "$D/watch/nv.json" | grep -q "^nv: .*peak 3000"'
+
 # A cubin named by hash: the SM comes from e_flags (bits 8-15), here 0x6005604 as on an sm_86 cubin.
 python3 -I - "$D/0235ddf2f450379e.cubin" <<'EOF2'
 import struct, sys

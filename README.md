@@ -71,6 +71,19 @@ or more than 4 GB held in `/tmp`. `--json` gives the same facts for a log; thres
 `LEO_VRAM_FREE_MB`, `LEO_MAX_LOAD`, `LEO_MAX_TMPFS_MB`. With an AMD iGPU and an NVIDIA card, the larger card
 is used and the line names it; `LEO_GPU=amd|nvidia` forces one.
 
+## Record a run from start to end
+
+`leo-watch` wraps any command and samples the machine four times a second until it ends: VRAM, GPU load,
+power, temperatures and clocks (AMD, or NVIDIA through one running `nvidia-smi`), CPU load, free RAM, and
+the command's RSS and disk reads. It prints one line with the VRAM before and at the peak, and with `-o`
+also writes every sample as CSV and a summary as JSON. State the peak when two runs are compared: a
+smaller expert cache looks like a slower build.
+
+```sh
+bin/leo-watch -o runs/before -- rustingstrata bench --model m.gguf --gpu
+bin/leo-watch --show runs/*.json        # one line a run
+```
+
 ## Compare two settings
 
 An experiment is a TOML file with the base command and two or more arms. Each arm may add environment
@@ -267,6 +280,7 @@ not been run on a card.
 | area | what is AMD now | what a port needs |
 |---|---|---|
 | VRAM sampling (`leo-preflight`, `leo-ab/margin_limit`) | `/sys/class/drm/card*/device/mem_info_vram_{total,used}` on amdgpu, through `bin/leo-gpu` | `nvidia-smi --query-gpu=memory.total,used,free`; NVML is the cheaper equivalent and not yet wired |
+| recording a run (`leo-watch`) | `gpu_busy_percent`, `mem_busy_percent` and hwmon under the same directory, through `leo-gpu.Sensors` | one `nvidia-smi --query-gpu=... -lms` for the whole run; no GTT, and one GPU temperature instead of edge, junction and memory |
 | which process holds the card | kfd's per-process list under `/sys/class/kfd/kfd/proc/` | `nvidia-smi --query-compute-apps=pid,process_name,used_memory`; the engine names stay the same |
 | cache and kernel objects (`leo-kernel`, `leo-ab` `promote`) | `.amdgcn` files in the engine JIT cache, AMDHSA msgpack metadata in the ELF note, gfx target in the file | `.cubin` or the cache format the engine writes, CUDA's `.nv.info` and the ELF note, a compiler target such as `sm_120`; the wave-slot rules become registers and shared memory per block |
 | occupancy rules (`leo-kernel`) | 1536 VGPRs per SIMD in 24-VGPR blocks, 16 wave slots, 64 KiB LDS per group | 65536 registers per SM, so `min(16, 1536 // ceil(vgprs/24))` becomes `65536 // (vgprs * 64)` resident warps, and the 64 KiB LDS cap becomes 48 KiB per block without the dynamic-shared-memory opt-in |

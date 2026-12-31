@@ -20,9 +20,10 @@ The AMD reader is the code the tools carried before: the driver's counter, which
 and the kernel's per-process list under `/sys/class/kfd/kfd/proc/`. The NVIDIA reader asks
 `nvidia-smi` once per call. There is no cheap counter to keep a two-second sampler off a process
 spawn, so `used_mb()` on NVIDIA is a `nvidia-smi` call, not a cached value: the caller samples it
-every `sample_s` and the stub tests depend on a fresh read.
+every `sample_s` and the stub tests depend on a fresh read. `Sensors` (for `leo-watch`) keeps one
+`nvidia-smi` running for the whole command instead and takes its latest line.
 """
-import argparse, csv, io, json, os, subprocess, sys
+import argparse, csv, io, json, os, shutil, subprocess, sys, threading
 from pathlib import Path
 
 VRAM_CARD = os.environ.get("LEO_VRAM_CARD")
@@ -42,18 +43,20 @@ def _run(argv):
     return r.stdout if r.returncode == 0 else None
 
 
+def _amd_dir():
+    """The sysfs directory of the amdgpu with the most VRAM (an iGPU must not win), or None."""
+    found = [Path(VRAM_CARD)] if VRAM_CARD else sorted(Path("/sys/class/drm").glob("card*/device"))
+    found = [d for d in found if (d / "mem_info_vram_total").exists()]
+    return max(found, key=lambda d: int((d / "mem_info_vram_total").read_text()), default=None)
+
+
 def _amd_card():
-    if VRAM_CARD:
-        d = Path(VRAM_CARD)
-        if (d / "mem_info_vram_total").exists():
-            return {"kind": "amd", "name": "amdgpu", "total_mb": int((d / "mem_info_vram_total").read_text()) >> 20,
-                    "used_mb": int((d / "mem_info_vram_used").read_text()) >> 20}
+    d = _amd_dir()
+    if d is None:
         return None
-    for d in sorted(Path("/sys/class/drm").glob("card*/device")):
-        if (d / "mem_info_vram_total").exists():
-            return {"kind": "amd", "name": _amd_name(d), "total_mb": int((d / "mem_info_vram_total").read_text()) >> 20,
-                    "used_mb": int((d / "mem_info_vram_used").read_text()) >> 20}
-    return None
+    return {"kind": "amd", "name": "amdgpu" if VRAM_CARD else _amd_name(d),
+            "total_mb": int((d / "mem_info_vram_total").read_text()) >> 20,
+            "used_mb": int((d / "mem_info_vram_used").read_text()) >> 20}
 
 
 def _amd_name(d):
@@ -95,6 +98,78 @@ def used_mb(device=0):
     """The card's used VRAM, read now; None when there is no counter. Never cache this across calls."""
     c = card(device)
     return None if c is None else c["used_mb"]
+
+
+#: Column of `Sensors.read` -> what nvidia-smi calls it. A card without a sensor answers "[N/A]".
+SMI_SENSORS = {"vram_mb": "memory.used", "gpu_pct": "utilization.gpu", "vram_bus_pct": "utilization.memory", "power_w": "power.draw",
+               "gpu_c": "temperature.gpu", "sclk_mhz": "clocks.sm", "mclk_mhz": "clocks.mem"}
+
+
+def _number(text, div=1):
+    try:
+        return round(float(text) / div, 1)
+    except ValueError:
+        return None
+
+
+class Sensors:
+    """VRAM, load, power, temperatures and clocks of the card `card()` names, for a sampler: `read()` gives the
+    columns as they are now, None where there is no value, and `close()` ends the reader."""
+
+    def __init__(self, interval, device=0):
+        self.card, self.files, self.proc, self.latest = card(device), {}, None, {}
+        if self.card and self.card["kind"] == "amd":
+            self._amd_files(_amd_dir())
+        elif self.card:
+            self._start_smi(interval, device)
+
+    def _amd_files(self, d):
+        self.files = {"vram_mb": (d / "mem_info_vram_used", 1 << 20), "gtt_mb": (d / "mem_info_gtt_used", 1 << 20),
+                      "gpu_pct": (d / "gpu_busy_percent", 1), "vram_bus_pct": (d / "mem_busy_percent", 1)}
+        for h in d.glob("hwmon/hwmon*"):
+            avg = h / "power1_average"
+            self.files["power_w"] = (avg if avg.exists() else h / "power1_input", 1e6)
+            for kind, unit, div in (("temp", "c", 1000), ("freq", "mhz", 1e6)):  # edge_c, junction_c, mem_c, sclk_mhz, mclk_mhz
+                for f in sorted(h.glob(f"{kind}*_label")):
+                    self.files[f"{f.read_text().strip()}_{unit}"] = (f.with_name(f.name.replace("_label", "_input")), div)
+
+    def _start_smi(self, interval, device):
+        self.latest = dict.fromkeys(SMI_SENSORS)
+        # stdbuf: a program that writes to a pipe may hold its lines back until a block is full.
+        argv = (["stdbuf", "-oL"] if shutil.which("stdbuf") else []) + [
+            SMI, "--id", str(device), f"--query-gpu={','.join(SMI_SENSORS.values())}", "--format=csv,noheader,nounits",
+            "-lms", str(max(1, round(interval * 1000)))]
+        try:
+            self.proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+        except OSError:
+            return
+        first = threading.Event()
+        threading.Thread(target=self._follow, args=(first,), daemon=True).start()
+        first.wait(5)
+
+    def _follow(self, first):
+        for row in csv.reader(self.proc.stdout, skipinitialspace=True):
+            if len(row) == len(SMI_SENSORS):
+                self.latest = {k: _number(v) for k, v in zip(SMI_SENSORS, row)}
+                first.set()
+        self.latest = dict.fromkeys(SMI_SENSORS)  # it ended: no value is better than an old one
+        first.set()
+
+    def read(self):
+        if not self.files:
+            return dict(self.latest)
+        out = {}
+        for k, (f, div) in self.files.items():
+            try:
+                out[k] = _number(f.read_text(), div)
+            except OSError:
+                out[k] = None
+        return out
+
+    def close(self):
+        if self.proc:
+            self.proc.terminate()
+            self.proc.wait()
 
 
 def _amd_holders():

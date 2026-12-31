@@ -1,11 +1,25 @@
 #!/usr/bin/env bash
-# A stand-in for nvidia-smi for the leo-ab tests: one card, memory from FAKE_SMI_TOTAL/FAKE_SMI_USED,
-# one compute process. Answers the two queries leo-gpu makes and nothing else.
+# A stand-in for nvidia-smi for the tests: one card, memory from FAKE_SMI_TOTAL/FAKE_SMI_USED, one compute
+# process. Answers the queries leo-gpu makes and nothing else. With -lms MS it repeats its sensor line, adding
+# 1000 MB from the third line on, and ends after FAKE_SMI_LINES lines if that is set.
 total=${FAKE_SMI_TOTAL:-16304}
 used=${FAKE_SMI_USED:-2000}
+query= ms= prev=
 for a in "$@"; do
   case "$a" in
-    --query-gpu=*) echo "0, Fake RTX, $total, $used, $((total - used))" ;;
-    --query-compute-apps=*) [ "$used" -gt 1024 ] && echo "4242, python, $used" ;;
+    --query-*) query=$a ;;
   esac
+  [ "$prev" = -lms ] && ms=$a
+  prev=$a
 done
+case "$query" in
+  --query-gpu=index,*) echo "0, Fake RTX, $total, $used, $((total - used))" ;;
+  --query-gpu=memory.used,utilization.gpu,utilization.memory,power.draw,temperature.gpu,clocks.sm,clocks.mem)
+    for ((n = 1; n <= ${FAKE_SMI_LINES:-1000000}; n++)); do
+      echo "$((used + (n > 2 ? 1000 : 0))), 97, 40, 212.55, 71, [N/A], 10501"
+      [ -n "$ms" ] || break
+      sleep "$(printf '%d.%03d' $((ms / 1000)) $((ms % 1000)))"
+    done ;;
+  --query-compute-apps=*) [ "$used" -gt 1024 ] && echo "4242, python, $used" ;;
+esac
+exit 0
